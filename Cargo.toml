@@ -8,6 +8,7 @@ description = "The ultimate unified hash cracking orchestrator maximizing Hashca
 [dependencies]
 clap = { version = "4.4", features = ["derive"] }
 regex = "1.10"
+lazy_static = "1.4"
 log = "0.4"
 env_logger = "0.10"
 anyhow = "1.0"
