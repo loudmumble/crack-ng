@@ -1,14 +1,13 @@
 const fs = require('fs');
+
 let content = fs.readFileSync('src/main.rs', 'utf8');
 
-// Fix unused variables warnings
-content = content.replace("let state_clone = state.clone();", "");
-content = content.replace("let (mut cmd, is_hashcat)", "let (cmd, is_hashcat)");
-
-// Fix missing references for the async tasks
+// Fix mutable borrow issue in Rust
 content = content.replace(
-    "let status = child.wait().await?;",
-    "let status = child.wait().await?;\n    let mut s = state.lock().await;\n    if status.success() {\n        s.status = \"Cracked\".to_string();\n    } else if status.code() == Some(1) {\n        s.status = \"Exhausted\".to_string();\n    } else {\n        s.status = format!(\"Exited with code: {:?}\", status.code());\n    }\n"
+    'state_lock.log.push(if state_lock.is_paused { "[*] Engine Paused...".to_string() } else { "[*] Engine Resumed...".to_string() });',
+    'let msg = if state_lock.is_paused { "[*] Engine Paused...".to_string() } else { "[*] Engine Resumed...".to_string() };\n                        state_lock.log.push(msg);'
 );
-// I already wrote that block in the file, let me just fix the compilation completely by building release
+
+content = content.replace('let (mut cmd, is_hashcat) =', 'let (cmd, is_hashcat) =');
+
 fs.writeFileSync('src/main.rs', content);
