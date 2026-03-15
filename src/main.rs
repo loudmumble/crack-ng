@@ -21,9 +21,10 @@ use crossterm::{
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use serde::Serialize;
+use serde::{Serialize, Deserialize};
 use std::io::Write;
 use tempfile::NamedTempFile;
+use chrono::Local;
 
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
@@ -53,6 +54,14 @@ struct Args {
     #[arg(long)]
     export: Option<PathBuf>,
 
+    /// Save the current session so it can be resumed later
+    #[arg(long)]
+    session: Option<String>,
+
+    /// Resume a previously saved session
+    #[arg(long)]
+    resume: Option<String>,
+
     #[arg(last = true)]
     passthrough: Vec<String>,
 }
@@ -79,21 +88,22 @@ lazy_static! {
     ];
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Job {
     id: usize,
     algo_name: String,
     hashcat_mode: Option<String>,
     jtr_format: Option<String>,
-    hash_file_path: PathBuf,
+    hash_file_path: String, // String for serialization
     total_hashes: usize,
     status: String,
     speed: String,
     eta: String,
     cracked: usize,
+    engine_used: String,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct CrackState {
     jobs: Vec<Job>,
     active_job_idx: Option<usize>,
@@ -101,15 +111,17 @@ struct CrackState {
     recovered: Vec<ExportRecord>,
     is_paused: bool,
     show_help: bool,
-    active_tab: usize, // 0 = Dashboard, 1 = Queue, 2 = Results
+    active_tab: usize, 
     overall_status: String,
+    start_time: Option<i64>,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 struct ExportRecord {
     hash: String,
     plaintext: String,
     algo: String,
+    timestamp: String,
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
@@ -127,87 +139,121 @@ fn has_gpu() -> bool {
     std::process::Command::new("nvidia-smi").output().map(|out| out.status.success()).unwrap_or(false)
 }
 
+fn get_session_dir() -> PathBuf {
+    let mut path = home::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    path.push(".crack-ng");
+    path.push("sessions");
+    fs::create_dir_all(&path).unwrap_or_default();
+    path
+}
+
+fn save_session(session_name: &str, state: &CrackState) -> Result<()> {
+    let mut path = get_session_dir();
+    path.push(format!("{}.json", session_name));
+    let json = serde_json::to_string_pretty(state)?;
+    fs::write(path, json)?;
+    Ok(())
+}
+
+fn load_session(session_name: &str) -> Result<CrackState> {
+    let mut path = get_session_dir();
+    path.push(format!("{}.json", session_name));
+    let json = fs::read_to_string(&path).context(format!("Could not find session file at {:?}", path))?;
+    let state: CrackState = serde_json::from_str(&json)?;
+    Ok(state)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let content = fs::read_to_string(&args.hashes).context("Failed to read hash file")?;
     
-    let mut categorized_hashes: HashMap<String, Vec<String>> = HashMap::new();
-    let mut unknown_hashes: Vec<String> = Vec::new();
-
-    // 1. Massive Auto-Router & Multi-Hash Separator
-    for line in content.lines() {
-        let h = line.trim();
-        if h.is_empty() { continue; }
-        if let Some(sig) = SIGNATURES.iter().find(|s| s.regex.is_match(h)) {
-            categorized_hashes.entry(sig.name.to_string()).or_default().push(h.to_string());
-        } else {
-            unknown_hashes.push(h.to_string());
-        }
-    }
-
-    let mut jobs: Vec<Job> = Vec::new();
-    let mut job_counter = 0;
-
-    for (algo, hashes) in categorized_hashes {
-        let sig = SIGNATURES.iter().find(|s| s.name == algo).unwrap();
-        let mut tmp = NamedTempFile::new()?;
-        for h in &hashes { writeln!(tmp, "{}", h)?; }
-        let path = tmp.into_temp_path().keep()?; // Persist until we clean up manually or OS does
-
-        jobs.push(Job {
-            id: job_counter,
-            algo_name: algo.clone(),
-            hashcat_mode: sig.hashcat_mode.map(|s| s.to_string()),
-            jtr_format: sig.jtr_format.map(|s| s.to_string()),
-            hash_file_path: path,
-            total_hashes: hashes.len(),
-            status: "Pending".to_string(),
-            speed: "-".to_string(),
-            eta: "-".to_string(),
-            cracked: 0,
-        });
-        job_counter += 1;
-    }
-
-    // 2. Fallback routing for unknowns
-    if !unknown_hashes.is_empty() {
-        let mut tmp = NamedTempFile::new()?;
-        for h in &unknown_hashes { writeln!(tmp, "{}", h)?; }
-        let path = tmp.into_temp_path().keep()?;
-
-        let mut hc_mode = None;
-        let mut jt_fmt = None;
-
-        if let Some(m) = &args.mode {
-            // User provided universal fallback
-            hc_mode = Some(m.clone());
-            jt_fmt = Some(m.clone());
-        }
-
-        jobs.push(Job {
-            id: job_counter,
-            algo_name: if args.mode.is_some() { format!("Fallback Mode: {}", args.mode.as_ref().unwrap()) } else { "Unknown (Skipped)".to_string() },
-            hashcat_mode: hc_mode,
-            jtr_format: jt_fmt,
-            hash_file_path: path,
-            total_hashes: unknown_hashes.len(),
-            status: if args.mode.is_some() { "Pending".to_string() } else { "Skipped - Missing Mode".to_string() },
-            speed: "-".to_string(),
-            eta: "-".to_string(),
-            cracked: 0,
-        });
-    }
-
-    let total_hashes_all_jobs: usize = jobs.iter().map(|j| j.total_hashes).sum();
-
-    let state = Arc::new(Mutex::new(CrackState {
-        jobs,
-        active_job_idx: None,
-        log: vec![format!("[*] Loaded {} total hashes across {} algorithms", total_hashes_all_jobs, job_counter)],
-        overall_status: "Orchestrating Queue".to_string(),
+    let mut initial_state = CrackState {
+        overall_status: "Initializing".to_string(),
+        start_time: Some(Local::now().timestamp()),
+        log: vec!["[*] crack-ng v2.0 Started".to_string()],
         ..Default::default()
-    }));
+    };
+
+    // If resuming, override initial state
+    if let Some(session_name) = &args.resume {
+        println!("[*] Resuming session: {}", session_name);
+        initial_state = load_session(session_name)?;
+        initial_state.log.push(format!("[*] Successfully restored session '{}'", session_name));
+        initial_state.overall_status = "Resumed Orchestrator".to_string();
+    } else {
+        // New Job Parse Logic
+        let content = fs::read_to_string(&args.hashes).context("Failed to read hash file")?;
+        let mut categorized_hashes: HashMap<String, Vec<String>> = HashMap::new();
+        let mut unknown_hashes: Vec<String> = Vec::new();
+
+        for line in content.lines() {
+            let h = line.trim();
+            if h.is_empty() { continue; }
+            if let Some(sig) = SIGNATURES.iter().find(|s| s.regex.is_match(h)) {
+                categorized_hashes.entry(sig.name.to_string()).or_default().push(h.to_string());
+            } else {
+                unknown_hashes.push(h.to_string());
+            }
+        }
+
+        let mut job_counter = 0;
+        let mut temp_paths = Vec::new(); // Keep alive for lifetime of app
+
+        for (algo, hashes) in categorized_hashes {
+            let sig = SIGNATURES.iter().find(|s| s.name == algo).unwrap();
+            let mut tmp = NamedTempFile::new()?;
+            for h in &hashes { writeln!(tmp, "{}", h)?; }
+            let path = tmp.into_temp_path().keep()?; 
+
+            initial_state.jobs.push(Job {
+                id: job_counter,
+                algo_name: algo.clone(),
+                hashcat_mode: sig.hashcat_mode.map(|s| s.to_string()),
+                jtr_format: sig.jtr_format.map(|s| s.to_string()),
+                hash_file_path: path.to_string_lossy().to_string(),
+                total_hashes: hashes.len(),
+                status: "Pending".to_string(),
+                speed: "-".to_string(),
+                eta: "-".to_string(),
+                cracked: 0,
+                engine_used: "Pending".to_string(),
+            });
+            temp_paths.push(path);
+            job_counter += 1;
+        }
+
+        if !unknown_hashes.is_empty() {
+            let mut tmp = NamedTempFile::new()?;
+            for h in &unknown_hashes { writeln!(tmp, "{}", h)?; }
+            let path = tmp.into_temp_path().keep()?;
+
+            let mut hc_mode = None;
+            let mut jt_fmt = None;
+
+            if let Some(m) = &args.mode {
+                hc_mode = Some(m.clone());
+                jt_fmt = Some(m.clone());
+            }
+
+            initial_state.jobs.push(Job {
+                id: job_counter,
+                algo_name: if args.mode.is_some() { format!("Fallback Mode: {}", args.mode.as_ref().unwrap()) } else { "Unknown (Skipped)".to_string() },
+                hashcat_mode: hc_mode,
+                jtr_format: jt_fmt,
+                hash_file_path: path.to_string_lossy().to_string(),
+                total_hashes: unknown_hashes.len(),
+                status: if args.mode.is_some() { "Pending".to_string() } else { "Skipped".to_string() },
+                speed: "-".to_string(),
+                eta: "-".to_string(),
+                cracked: 0,
+                engine_used: "None".to_string(),
+            });
+        }
+        
+        initial_state.log.push(format!("[*] Loaded {} jobs across algorithms", initial_state.jobs.len()));
+    }
+
+    let state = Arc::new(Mutex::new(initial_state));
 
     if args.no_tui {
         println!("[*] crack-ng - Running in standard CLI batch mode...");
@@ -219,7 +265,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    // 3. WOW-Factor TUI Setup
+    // 3. Ultra-Polished TUI Setup
     enable_raw_mode()?;
     let mut stdout = std::io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
@@ -236,6 +282,8 @@ async fn main() -> Result<()> {
         mode: args.mode.clone(),
         no_tui: args.no_tui,
         export: args.export.clone(),
+        session: args.session.clone(),
+        resume: args.resume.clone(),
         passthrough: args.passthrough.clone(),
     };
 
@@ -252,11 +300,11 @@ async fn main() -> Result<()> {
                 .constraints([Constraint::Length(3), Constraint::Min(10), Constraint::Length(1)].as_ref())
                 .split(size);
 
-            // Header & Tabs
+            let session_txt = if let Some(sn) = &args.session { format!(" [Session: {}] ", sn) } else { " [Ephemeral Session] ".to_string() };
             let titles = vec![" [1] Live Dashboard ", " [2] Job Queue ", " [3] Recovered Plaintexts "];
             let tabs = ratatui::widgets::Tabs::new(titles.iter().cloned().map(Line::from).collect::<Vec<_>>())
                 .select(s.active_tab)
-                .block(Block::default().borders(Borders::ALL).border_type(BorderType::Rounded).title(" crack-ng v2.0 - Multi-Algo Orchestrator ").title_alignment(Alignment::Center))
+                .block(Block::default().borders(Borders::ALL).border_type(BorderType::Rounded).title(format!(" crack-ng v2.0 - Ultimate Orchestrator{} ", session_txt)).title_alignment(Alignment::Center))
                 .highlight_style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
                 .divider(Span::raw("|"));
             f.render_widget(tabs, chunks[0]);
@@ -273,60 +321,87 @@ async fn main() -> Result<()> {
                     let log_list = List::new(log_lines).block(Block::default().title(" Event Stream ").borders(Borders::ALL).border_type(BorderType::Rounded));
                     f.render_widget(log_list, dash_chunks[0]);
 
-                    let mut active_job_txt = vec![Line::from(vec![Span::styled("Overall Status: ", Style::default().fg(Color::DarkGray)), Span::styled(&s.overall_status, Style::default().fg(Color::Cyan))])];
+                    let mut active_job_txt = vec![Line::from(vec![Span::styled("Overall Status: ", Style::default().fg(Color::DarkGray)), Span::styled(&s.overall_status, Style::default().fg(if s.overall_status == "Finished" {Color::Green} else {Color::Cyan}))])];
+                    
+                    let uptime = if let Some(start) = s.start_time {
+                        let diff = Local::now().timestamp() - start;
+                        format!("{:02}:{:02}:{:02}", diff / 3600, (diff % 3600) / 60, diff % 60)
+                    } else { "00:00:00".to_string() };
+                    active_job_txt.push(Line::from(vec![Span::styled("Uptime:         ", Style::default().fg(Color::DarkGray)), Span::raw(uptime)]));
                     active_job_txt.push(Line::from(""));
+
                     if let Some(idx) = s.active_job_idx {
                         let j = &s.jobs[idx];
                         active_job_txt.push(Line::from(vec![Span::styled("Active Algo: ", Style::default().fg(Color::DarkGray)), Span::styled(&j.algo_name, Style::default().fg(Color::Magenta))]));
+                        active_job_txt.push(Line::from(vec![Span::styled("Engine:      ", Style::default().fg(Color::DarkGray)), Span::styled(&j.engine_used, Style::default().fg(Color::LightBlue))]));
                         active_job_txt.push(Line::from(vec![Span::styled("Job Status:  ", Style::default().fg(Color::DarkGray)), Span::styled(&j.status, Style::default().fg(Color::Yellow))]));
                         active_job_txt.push(Line::from(vec![Span::styled("Speed:       ", Style::default().fg(Color::DarkGray)), Span::raw(&j.speed)]));
-                        active_job_txt.push(Line::from(vec![Span::styled("Target Pool: ", Style::default().fg(Color::DarkGray)), Span::raw(format!("{}", j.total_hashes))]));
+                        
+                        let pct = if j.total_hashes > 0 { (j.cracked as f64 / j.total_hashes as f64) * 100.0 } else { 0.0 };
+                        active_job_txt.push(Line::from(vec![Span::styled("Job Cracked: ", Style::default().fg(Color::DarkGray)), Span::raw(format!("{}/{} ({:.1}%)", j.cracked, j.total_hashes, pct))]));
+                        active_job_txt.push(Line::from(vec![Span::styled("Temp File:   ", Style::default().fg(Color::DarkGray)), Span::raw(&j.hash_file_path)]));
                     } else {
-                        active_job_txt.push(Line::from("No active job."));
+                        active_job_txt.push(Line::from("No active job running."));
                     }
                     active_job_txt.push(Line::from(""));
-                    active_job_txt.push(Line::from(vec![Span::styled("Total Recovered: ", Style::default().fg(Color::Green)), Span::raw(format!("{}", s.recovered.len()))]));
+                    active_job_txt.push(Line::from(vec![Span::styled("Global Recovered: ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)), Span::styled(format!("{}", s.recovered.len()), Style::default().fg(Color::Green))]));
 
                     let stats = Paragraph::new(active_job_txt).block(Block::default().title(" Telemetry ").borders(Borders::ALL).border_type(BorderType::Rounded));
                     f.render_widget(stats, dash_chunks[1]);
                 },
                 1 => { // Job Queue Table
                     let rows: Vec<Row> = s.jobs.iter().map(|j| {
+                        let pct = if j.total_hashes > 0 { (j.cracked as f64 / j.total_hashes as f64) * 100.0 } else { 0.0 };
                         Row::new(vec![
                             j.algo_name.clone(),
+                            j.engine_used.clone(),
                             j.total_hashes.to_string(),
+                            format!("{:.1}%", pct),
                             j.status.clone(),
                             j.speed.clone(),
-                        ]).style(if j.status == "Cracking" { Style::default().fg(Color::Yellow) } else if j.status == "Complete" || j.status == "Exhausted" { Style::default().fg(Color::DarkGray) } else { Style::default() })
+                        ]).style(if j.status == "Cracking" { Style::default().fg(Color::Yellow) } else if j.status == "Complete" { Style::default().fg(Color::Green) } else if j.status == "Exhausted" || j.status.contains("Skipped") { Style::default().fg(Color::DarkGray) } else { Style::default() })
                     }).collect();
-                    let widths = [Constraint::Percentage(40), Constraint::Percentage(20), Constraint::Percentage(20), Constraint::Percentage(20)];
+                    let widths = [Constraint::Percentage(25), Constraint::Percentage(15), Constraint::Percentage(15), Constraint::Percentage(15), Constraint::Percentage(15), Constraint::Percentage(15)];
                     let table = Table::new(rows, widths)
-                        .header(Row::new(vec!["Algorithm", "Hashes", "Status", "Speed"]).style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)))
-                        .block(Block::default().title(" Batch Queue ").borders(Borders::ALL).border_type(BorderType::Rounded));
+                        .header(Row::new(vec!["Algorithm", "Engine", "Total Hashes", "Cracked", "Status", "Speed"]).style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)))
+                        .block(Block::default().title(format!(" Batch Queue ({} Jobs) ", s.jobs.len())).borders(Borders::ALL).border_type(BorderType::Rounded));
                     f.render_widget(table, chunks[1]);
                 },
                 2 => { // Results Table
                     let rows: Vec<Row> = s.recovered.iter().map(|r| {
-                        Row::new(vec![r.algo.clone(), r.hash.clone(), r.plaintext.clone()]).style(Style::default().fg(Color::Green))
+                        Row::new(vec![r.timestamp.clone(), r.algo.clone(), r.hash.clone(), r.plaintext.clone()]).style(Style::default().fg(Color::Green))
                     }).collect();
-                    let widths = [Constraint::Percentage(20), Constraint::Percentage(40), Constraint::Percentage(40)];
+                    let widths = [Constraint::Percentage(15), Constraint::Percentage(15), Constraint::Percentage(35), Constraint::Percentage(35)];
                     let table = Table::new(rows, widths)
-                        .header(Row::new(vec!["Algorithm", "Hash", "Plaintext"]).style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)))
+                        .header(Row::new(vec!["Timestamp", "Algorithm", "Hash", "Plaintext"]).style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)))
                         .block(Block::default().title(format!(" Recovered Database ({}) ", s.recovered.len())).borders(Borders::ALL).border_type(BorderType::Rounded));
                     f.render_widget(table, chunks[1]);
                 },
                 _ => {}
             }
 
-            let footer = Paragraph::new(" [1-3] Switch Tabs | [Q/Ctrl+C] Quit | [?] Help ")
+            let footer = Paragraph::new(" [1-3] Switch Tabs | [Q/Ctrl+C] Quit | [?] Help | [S] Force Save Session ")
                 .style(Style::default().fg(Color::DarkGray)).alignment(Alignment::Center);
             f.render_widget(footer, chunks[2]);
 
             if s.show_help {
-                let area = centered_rect(40, 30, size);
+                let area = centered_rect(50, 40, size);
                 f.render_widget(Clear, area);
-                let help = Paragraph::new(vec![Line::from("Q: Quit"), Line::from("1, 2, 3: Switch views"), Line::from("?: Toggle Help")])
-                    .block(Block::default().title(" Help ").borders(Borders::ALL).border_type(BorderType::Double).style(Style::default().fg(Color::Yellow)));
+                let help = Paragraph::new(vec![
+                    Line::from(Span::styled("Keyboard Shortcuts", Style::default().add_modifier(Modifier::BOLD))),
+                    Line::from(""),
+                    Line::from("Q / Ctrl+C : Gracefully terminate & exit"),
+                    Line::from("1, 2, 3    : Navigate interface tabs"),
+                    Line::from("S          : Force save current session to ~/.crack-ng/sessions/"),
+                    Line::from("?          : Toggle this help menu"),
+                    Line::from(""),
+                    Line::from(Span::styled("Advanced Features", Style::default().add_modifier(Modifier::BOLD))),
+                    Line::from("--session <name> : Saves job queue and cracked passwords to disk incrementally."),
+                    Line::from("--resume <name>  : Skips hash parsing and instantly resumes a saved queue."),
+                    Line::from("--export <file>  : Auto-dumps Recovered Database to JSON or CSV on exit."),
+                    Line::from("--mode <id>      : Universal fallback mode for unidentified hashes in your file."),
+                ])
+                .block(Block::default().title(" Help & Operations ").borders(Borders::ALL).border_type(BorderType::Double).style(Style::default().fg(Color::Yellow)));
                 f.render_widget(help, area);
             }
         })?;
@@ -341,6 +416,17 @@ async fn main() -> Result<()> {
                     KeyCode::Char('2') => st.active_tab = 1,
                     KeyCode::Char('3') => st.active_tab = 2,
                     KeyCode::Char('?') => st.show_help = !st.show_help,
+                    KeyCode::Char('s') => {
+                        if let Some(session_name) = &args.session {
+                            if let Err(e) = save_session(session_name, &st) {
+                                st.log.push(format!("[!] Session save failed: {}", e));
+                            } else {
+                                st.log.push(format!("[+] Session '{}' forcefully saved to disk.", session_name));
+                            }
+                        } else {
+                            st.log.push("[!] Cannot save: No --session <name> argument provided at startup.".to_string());
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -355,8 +441,18 @@ async fn main() -> Result<()> {
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
 
+    let s = state.lock().await;
+    
+    // Auto-save session on exit if requested
+    if let Some(session_name) = &args.session {
+        if let Err(e) = save_session(session_name, &s) {
+            println!("[-] Failed to auto-save session on exit: {}", e);
+        } else {
+            println!("[+] Session state automatically saved to '{}'", session_name);
+        }
+    }
+
     if let Some(export_path) = args.export {
-        let s = state.lock().await;
         export_results(&export_path, &s.recovered)?;
         println!("[+] Exported {} hashes to {}", s.recovered.len(), export_path.display());
     }
@@ -371,11 +467,21 @@ async fn run_orchestrator(args: &Args, state: Arc<Mutex<CrackState>>) {
     for i in 0..num_jobs {
         {
             let mut s = state.lock().await;
-            if s.jobs[i].status.contains("Skipped") { continue; }
+            if s.jobs[i].status == "Complete" || s.jobs[i].status == "Exhausted" || s.jobs[i].status.contains("Skipped") { continue; } // Handle resumes
             s.active_job_idx = Some(i);
             s.jobs[i].status = "Cracking".to_string();
             let msg = format!("[*] Starting batch job {}/{} ({})", i+1, num_jobs, s.jobs[i].algo_name);
             s.log.push(msg);
+            
+            // Set engine string for UI
+            if use_gpu && s.jobs[i].hashcat_mode.is_some() {
+                s.jobs[i].engine_used = "Hashcat GPU".to_string();
+            } else if s.jobs[i].jtr_format.is_some() {
+                s.jobs[i].engine_used = "Jumbo John".to_string();
+            } else {
+                s.jobs[i].status = "Skipped (No Engine)".to_string();
+                continue;
+            }
         }
 
         let job = state.lock().await.jobs[i].clone();
@@ -415,6 +521,7 @@ async fn run_orchestrator(args: &Args, state: Arc<Mutex<CrackState>>) {
 
         let st_out = state.clone();
         let algo_name_out = job.algo_name.clone();
+        let session_name_out = args.session.clone();
 
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout).lines();
@@ -426,18 +533,33 @@ async fn run_orchestrator(args: &Args, state: Arc<Mutex<CrackState>>) {
                         if parts.len() > 5 { s.jobs[i].speed = format!("{} H/s", parts[4]); }
                     } else if line.contains(":") {
                         let parts: Vec<&str> = line.splitn(2, ':').collect();
-                        s.recovered.push(ExportRecord { hash: parts[0].to_string(), plaintext: parts[1].to_string(), algo: algo_name_out.clone() });
-                        s.jobs[i].cracked += 1;
+                        let pt = parts[1].to_string();
+                        // Only add if we haven't seen it
+                        if !s.recovered.iter().any(|r| r.plaintext == pt && r.hash == parts[0]) {
+                            s.recovered.push(ExportRecord { hash: parts[0].to_string(), plaintext: pt, algo: algo_name_out.clone(), timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string() });
+                            s.jobs[i].cracked += 1;
+                            
+                            // Auto-save checkpoint
+                            if let Some(sn) = &session_name_out {
+                                let _ = save_session(sn, &s);
+                            }
+                        }
                     } else {
                         s.log.push(line.clone());
                     }
                 } else {
                     if line.contains("Loaded") || line.contains("remaining") {
-                        // JtR is running
+                        // JtR running
                     } else if line.contains(":") && !line.contains("No password hashes") && !line.contains("Warning") {
                         let parts: Vec<&str> = line.splitn(2, ':').collect();
-                        s.recovered.push(ExportRecord { hash: parts[0].to_string(), plaintext: parts[1].to_string(), algo: algo_name_out.clone() });
-                        s.jobs[i].cracked += 1;
+                        let pt = parts[1].to_string();
+                        if !s.recovered.iter().any(|r| r.plaintext == pt && r.hash == parts[0]) {
+                            s.recovered.push(ExportRecord { hash: parts[0].to_string(), plaintext: pt, algo: algo_name_out.clone(), timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string() });
+                            s.jobs[i].cracked += 1;
+                            if let Some(sn) = &session_name_out {
+                                let _ = save_session(sn, &s);
+                            }
+                        }
                     } else {
                         s.log.push(line.clone());
                     }
@@ -458,12 +580,17 @@ async fn run_orchestrator(args: &Args, state: Arc<Mutex<CrackState>>) {
 
         let status = child.wait().await.unwrap_or_default();
         let mut s = state.lock().await;
-        s.jobs[i].status = if status.success() { "Complete".to_string() } else { "Exhausted/Error".to_string() };
+        s.jobs[i].status = if status.success() { "Complete".to_string() } else { "Exhausted".to_string() };
         s.log.push(format!("[*] Batch job {} finished.", i+1));
+        
+        // Save at end of each job
+        if let Some(sn) = &args.session { let _ = save_session(sn, &s); }
     }
 
-    state.lock().await.overall_status = "Finished".to_string();
-    state.lock().await.active_job_idx = None;
+    let mut s = state.lock().await;
+    s.overall_status = "Finished".to_string();
+    s.active_job_idx = None;
+    if let Some(sn) = &args.session { let _ = save_session(sn, &s); }
 }
 
 fn export_results(path: &PathBuf, recovered: &[ExportRecord]) -> Result<()> {
@@ -472,8 +599,8 @@ fn export_results(path: &PathBuf, recovered: &[ExportRecord]) -> Result<()> {
         fs::write(path, serde_json::to_string_pretty(recovered)?)?;
     } else {
         let mut wtr = csv::Writer::from_path(path)?;
-        wtr.write_record(&["algorithm", "hash", "plaintext"])?;
-        for r in recovered { wtr.write_record(&[&r.algo, &r.hash, &r.plaintext])?; }
+        wtr.write_record(&["timestamp", "algorithm", "hash", "plaintext"])?;
+        for r in recovered { wtr.write_record(&[&r.timestamp, &r.algo, &r.hash, &r.plaintext])?; }
         wtr.flush()?;
     }
     Ok(())
