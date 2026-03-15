@@ -185,7 +185,7 @@ async fn main() -> Result<()> {
         
     if args.hashes.is_none() {
         println!("[*] crack-ng - Starting in Database Viewer Mode...");
-        run_db_viewer().await?;
+        run_db_viewer(args.no_tui, &args.export).await?;
         return Ok(());
     }
     
@@ -623,14 +623,7 @@ fn export_results(path: &PathBuf, recovered: &[ExportRecord]) -> Result<()> {
 }
 
 
-async fn run_db_viewer() -> Result<()> {
-    enable_raw_mode()?;
-    let mut stdout = std::io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
-
-    // Aggregate all sessions
+async fn run_db_viewer(no_tui: bool, export_path: &Option<PathBuf>) -> Result<()> {
     let mut all_recovered: Vec<ExportRecord> = Vec::new();
     let session_dir = get_session_dir();
     if let Ok(entries) = fs::read_dir(&session_dir) {
@@ -648,6 +641,25 @@ async fn run_db_viewer() -> Result<()> {
             }
         }
     }
+
+    if no_tui {
+        println!("[*] crack-ng - Dumping Global Recovered Database...");
+        println!("[*] Recovered {} unique hashes.", all_recovered.len());
+        for r in &all_recovered {
+            println!("{}: {}", r.hash, r.plaintext);
+        }
+        if let Some(path) = export_path {
+            export_results(path, &all_recovered)?;
+            println!("[+] Exported to {}", path.display());
+        }
+        return Ok(());
+    }
+
+    enable_raw_mode()?;
+    let mut stdout = std::io::stdout();
+    execute!(stdout, EnterAlternateScreen)?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
 
     let mut show_help = false;
 
@@ -708,3 +720,4 @@ async fn run_db_viewer() -> Result<()> {
 
     Ok(())
 }
+
