@@ -1,8 +1,0 @@
-Building a new password cracker from scratch (re-implementing the cryptographic algorithms) instead of wrapping existing ones is a monumental task.
-
-Why not rewrite Hashcat/JtR from scratch?
-1. Hardware Optimization: Hashcat contains thousands of lines of highly hand-tuned OpenCL/CUDA assembly for specific GPU architectures (NVIDIA, AMD). Re-implementing MD5, SHA256, etc., in Rust/Go/C without these micro-optimizations means your new cracker will be orders of magnitude slower.
-2. Algorithm Breadth: Hashcat supports 300+ algorithms. JtR supports hundreds more. Reversing the specific padding, salting, and iteration logic for every proprietary format (like old MS Office docs, PDF encryption, exotic crypto wallets) is thousands of hours of work.
-3. The Wheel is Already Perfect: The bottleneck in password cracking isn't the orchestrator language; it's the GPU cycles. Hashcat is already pushing the theoretical limits of hardware.
-
-Therefore, the value proposition of a "Next-Gen" tool isn't replacing the math engine—it's replacing the terrible User Experience (UX), automating the workflow (auto-detecting hashes, distributing jobs, parsing results), and combining the strengths of CPU-only algorithms (JtR) and GPU-accelerated algorithms (Hashcat) into a single, unified interface.
