@@ -2,6 +2,7 @@ use clap::Parser;
 use lazy_static::lazy_static;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 
 #[derive(Parser, Debug, Clone)]
@@ -119,7 +120,7 @@ pub struct Job {
 pub struct CrackState {
     pub jobs: Vec<Job>,
     pub active_job_idx: Option<usize>,
-    pub log: Vec<String>,
+    pub log: VecDeque<String>,
     pub recovered: Vec<ExportRecord>,
     pub is_paused: bool,
     pub show_help: bool,
@@ -130,6 +131,41 @@ pub struct CrackState {
     pub cascade_stage: Option<String>,
     #[serde(default)]
     pub discovered_wordlists: Vec<String>,
+    /// Fast O(1) lookup for recovered hash deduplication: (hash, plaintext)
+    #[serde(skip)]
+    pub recovered_set: HashSet<(String, String)>,
+    /// Epoch seconds of last session save, for debouncing
+    #[serde(skip)]
+    pub last_save_time: i64,
+}
+
+impl CrackState {
+    /// Insert a recovered hash if not already seen. Returns true if inserted.
+    pub fn insert_recovered(&mut self, record: ExportRecord) -> bool {
+        let key = (record.hash.clone(), record.plaintext.clone());
+        if self.recovered_set.insert(key) {
+            self.recovered.push(record);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Rebuild the recovered_set from the recovered vec (e.g. after deserialization).
+    pub fn rebuild_recovered_set(&mut self) {
+        self.recovered_set = self.recovered
+            .iter()
+            .map(|r| (r.hash.clone(), r.plaintext.clone()))
+            .collect();
+    }
+
+    /// Push a log message, trimming to max 200 entries via O(1) pop_front.
+    pub fn push_log(&mut self, msg: String) {
+        self.log.push_back(msg);
+        while self.log.len() > 200 {
+            self.log.pop_front();
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone)]

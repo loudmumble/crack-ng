@@ -17,6 +17,8 @@ use crossterm::{
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 
+use std::collections::VecDeque;
+
 use crack_ng::state::{Args, CrackState, ExportRecord, Job, SIGNATURES};
 use crack_ng::session::{load_session, save_session};
 use crack_ng::engine::{run_orchestrator, run_cascade_orchestrator};
@@ -51,20 +53,21 @@ async fn main() -> Result<()> {
     let mut initial_state = CrackState {
         overall_status: "Initializing".to_string(),
         start_time: Some(Local::now().timestamp()),
-        log: vec!["[*] crack-ng v2.0 Started".to_string()],
+        log: VecDeque::from(vec!["[*] crack-ng v2.0 Started".to_string()]),
         ..Default::default()
     };
 
     // Read potfiles on startup to pre-populate recovered list
     let potfile_entries = potfile::read_potfiles();
     if !potfile_entries.is_empty() {
-        initial_state.log.push(format!("[*] Loaded {} entries from potfiles", potfile_entries.len()));
+        initial_state.push_log(format!("[*] Loaded {} entries from potfiles", potfile_entries.len()));
     }
 
     if let Some(session_name) = &args.resume {
         println!("[*] Resuming session: {}", session_name);
         initial_state = load_session(session_name)?;
-        initial_state.log.push(format!("[*] Successfully restored session '{}'", session_name));
+        initial_state.rebuild_recovered_set();
+        initial_state.push_log(format!("[*] Successfully restored session '{}'", session_name));
         initial_state.overall_status = "Resumed Orchestrator".to_string();
     } else {
 
@@ -88,7 +91,7 @@ async fn main() -> Result<()> {
         Vec::new()
     } else {
         let parsed = parser::parse_input(&content, format);
-        initial_state.log.push(format!("[*] Parsed {} hashes from structured input", parsed.len()));
+        initial_state.push_log(format!("[*] Parsed {} hashes from structured input", parsed.len()));
         parsed
     };
 
@@ -101,7 +104,7 @@ async fn main() -> Result<()> {
             if let Some(user) = &ph.username {
                 let domain_str = ph.domain.as_deref().unwrap_or("");
                 if !domain_str.is_empty() {
-                    initial_state.log.push(format!("[*] {}\\{} -> {}", domain_str, user, &ph.hash[..ph.hash.len().min(16)]));
+                    initial_state.push_log(format!("[*] {}\\{} -> {}", domain_str, user, &ph.hash[..ph.hash.len().min(16)]));
                 }
             }
             if let Some(hint) = ph.forced_algo {
@@ -115,9 +118,9 @@ async fn main() -> Result<()> {
 
     let (remaining_hashes, already_cracked) = potfile::filter_known_hashes(&hash_lines, &potfile_entries);
     if !already_cracked.is_empty() {
-        initial_state.log.push(format!("[+] {} hashes already cracked (from potfiles)", already_cracked.len()));
+        initial_state.push_log(format!("[+] {} hashes already cracked (from potfiles)", already_cracked.len()));
         for ac in &already_cracked {
-            initial_state.recovered.push(ExportRecord {
+            initial_state.insert_recovered(ExportRecord {
                 hash: ac.hash.clone(),
                 plaintext: ac.plaintext.clone(),
                 algo: "Potfile".to_string(),
@@ -145,6 +148,15 @@ async fn main() -> Result<()> {
 
         let mut job_counter = 0;
         let mut temp_paths = Vec::new();
+
+        for (algo, hashes) in &mut categorized_hashes {
+            let before = hashes.len();
+            let mut seen = std::collections::HashSet::new();
+            hashes.retain(|h| seen.insert(h.clone()));
+            if hashes.len() < before {
+                initial_state.push_log(format!("[*] Deduped {} -> {} hashes for {}", before, hashes.len(), algo));
+            }
+        }
 
         for (algo, hashes) in categorized_hashes {
             let (hc_mode, jtr_fmt) = if let Some((hc, jtr)) = forced_modes.get(&algo) {
@@ -176,6 +188,15 @@ async fn main() -> Result<()> {
             job_counter += 1;
         }
 
+        {
+            let before = unknown_hashes.len();
+            let mut seen = std::collections::HashSet::new();
+            unknown_hashes.retain(|h| seen.insert(h.clone()));
+            if unknown_hashes.len() < before {
+                initial_state.push_log(format!("[*] Deduped {} -> {} unknown hashes", before, unknown_hashes.len()));
+            }
+        }
+
         if !unknown_hashes.is_empty() {
             let mut tmp = NamedTempFile::new()?;
             for h in &unknown_hashes { writeln!(tmp, "{}", h)?; }
@@ -204,14 +225,14 @@ async fn main() -> Result<()> {
             });
         }
 
-        initial_state.log.push(format!("[*] Loaded {} jobs across algorithms", initial_state.jobs.len()));
+        initial_state.push_log(format!("[*] Loaded {} jobs across algorithms", initial_state.jobs.len()));
     }
 
     // Discover wordlists if cascade mode
     let cascade_config = if args.cascade {
         let wls = wordlist::discover_wordlists();
         let rules = wordlist::find_rules();
-        initial_state.log.push(format!("[*] Cascade: discovered {} wordlists, {} rule files", wls.len(), rules.len()));
+        initial_state.push_log(format!("[*] Cascade: discovered {} wordlists, {} rule files", wls.len(), rules.len()));
         initial_state.discovered_wordlists = wls.iter()
             .map(|wl| format!("{} ({} bytes) - {}", wl.name, wl.size_bytes, wl.path.display()))
             .collect();
@@ -295,12 +316,12 @@ async fn main() -> Result<()> {
                     KeyCode::Char('s') => {
                         if let Some(session_name) = &args.session {
                             if let Err(e) = save_session(session_name, &st) {
-                                st.log.push(format!("[!] Session save failed: {}", e));
+                                st.push_log(format!("[!] Session save failed: {}", e));
                             } else {
-                                st.log.push(format!("[+] Session '{}' forcefully saved to disk.", session_name));
+                                st.push_log(format!("[+] Session '{}' forcefully saved to disk.", session_name));
                             }
                         } else {
-                            st.log.push("[!] Cannot save: No --session <name> argument provided at startup.".to_string());
+                            st.push_log("[!] Cannot save: No --session <name> argument provided at startup.".to_string());
                         }
                     }
                     _ => {}

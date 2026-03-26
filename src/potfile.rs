@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct PotfileEntry {
@@ -36,7 +36,7 @@ pub fn read_potfiles() -> Vec<PotfileEntry> {
         .collect()
 }
 
-fn read_potfile_colon_format(path: &PathBuf, entries: &mut HashMap<String, String>) {
+fn read_potfile_colon_format(path: &Path, entries: &mut HashMap<String, String>) {
     if let Ok(content) = fs::read_to_string(path) {
         for line in content.lines() {
             let line = line.trim();
