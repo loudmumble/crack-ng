@@ -34,7 +34,12 @@ pub struct PolicyStats {
 }
 
 pub fn generate_report(state: &CrackState) -> CrackReport {
-    let total_hashes: usize = state.jobs.iter().map(|j| j.total_hashes).sum();
+    // Total hashes = job hashes + potfile-only recoveries (not in any job)
+    let job_hashes: usize = state.jobs.iter().map(|j| j.total_hashes).sum();
+    let job_cracked: usize = state.jobs.iter().map(|j| j.cracked).sum();
+    // Potfile-recovered hashes are in state.recovered but not in any job
+    let potfile_only = state.recovered.len().saturating_sub(job_cracked);
+    let total_hashes = job_hashes + potfile_only;
     let total_cracked = state.recovered.len();
     let crack_rate = if total_hashes > 0 {
         total_cracked as f64 / total_hashes as f64 * 100.0
@@ -50,7 +55,7 @@ pub fn generate_report(state: &CrackState) -> CrackReport {
     };
 
     // Per-algorithm stats
-    let by_algorithm: Vec<AlgoStats> = state
+    let mut by_algorithm: Vec<AlgoStats> = state
         .jobs
         .iter()
         .map(|j| {
@@ -67,6 +72,16 @@ pub fn generate_report(state: &CrackState) -> CrackReport {
             }
         })
         .collect();
+
+    // Add potfile-only recoveries as a separate line if any exist
+    if potfile_only > 0 {
+        by_algorithm.insert(0, AlgoStats {
+            name: "Potfile (pre-cracked)".to_string(),
+            total: potfile_only,
+            cracked: potfile_only,
+            rate: 100.0,
+        });
+    }
 
     let plaintexts: Vec<String> = state
         .recovered

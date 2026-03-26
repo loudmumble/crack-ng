@@ -304,6 +304,31 @@ async fn main() -> Result<()> {
         if event::poll(std::time::Duration::from_millis(150))? {
             if let Event::Key(key) = event::read()? {
                 let mut st = state.lock().await;
+
+                // Search input mode: capture chars for the search query
+                if st.search_active {
+                    match key.code {
+                        KeyCode::Esc => {
+                            st.search_active = false;
+                            st.search_query.clear();
+                        }
+                        KeyCode::Enter => {
+                            st.search_active = false;
+                        }
+                        KeyCode::Backspace => {
+                            st.search_query.pop();
+                            if st.search_query.is_empty() {
+                                st.search_active = false;
+                            }
+                        }
+                        KeyCode::Char(c) => {
+                            st.search_query.push(c);
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+
                 match key.code {
                     KeyCode::Char('q') => break,
                     KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
@@ -312,6 +337,29 @@ async fn main() -> Result<()> {
                     KeyCode::Char('3') => st.active_tab = 2,
                     KeyCode::Char('4') => st.active_tab = 3,
                     KeyCode::Char('5') => st.active_tab = 4,
+                    KeyCode::Tab => {
+                        let max_tab = 4;
+                        st.active_tab = if st.active_tab >= max_tab { 0 } else { st.active_tab + 1 };
+                    }
+                    KeyCode::BackTab => {
+                        let max_tab = 4;
+                        st.active_tab = if st.active_tab == 0 { max_tab } else { st.active_tab - 1 };
+                    }
+                    KeyCode::Char('/') if st.active_tab == 2 => {
+                        st.search_active = true;
+                        st.search_query.clear();
+                    }
+                    KeyCode::Esc if !st.search_query.is_empty() => {
+                        st.search_query.clear();
+                    }
+                    KeyCode::Char('e') | KeyCode::Char('E') => {
+                        let export_path = std::path::PathBuf::from("crack-ng-export.csv");
+                        let count = st.recovered.len();
+                        match export_results(&export_path, &st.recovered) {
+                            Ok(_) => st.push_log(format!("[+] Exported {} hashes to {}", count, export_path.display())),
+                            Err(e) => st.push_log(format!("[!] Export failed: {}", e)),
+                        }
+                    }
                     KeyCode::Char('?') => st.show_help = !st.show_help,
                     KeyCode::Char('s') => {
                         if let Some(session_name) = &args.session {

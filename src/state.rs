@@ -137,6 +137,12 @@ pub struct CrackState {
     /// Epoch seconds of last session save, for debouncing
     #[serde(skip)]
     pub last_save_time: i64,
+    /// Active search query for filtering recovered hashes
+    #[serde(skip)]
+    pub search_query: String,
+    /// Whether search input mode is active
+    #[serde(skip)]
+    pub search_active: bool,
 }
 
 impl CrackState {

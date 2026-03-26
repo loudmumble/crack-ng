@@ -104,18 +104,52 @@ pub fn draw_main_ui(f: &mut Frame, s: &CrackState, session_name: &Option<String>
             f.render_widget(table, chunks[1]);
         },
         2 => {
-            let rows: Vec<Row> = s.recovered.iter().map(|r| {
+            let content_area = if s.search_active || !s.search_query.is_empty() {
+                let split = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Length(3), Constraint::Min(5)].as_ref())
+                    .split(chunks[1]);
+                let cursor_char = if s.search_active { "_" } else { "" };
+                let search_bar = Paragraph::new(format!(" /{}{}", s.search_query, cursor_char))
+                    .block(Block::default().title(" Search (Esc to clear) ").borders(Borders::ALL).border_type(BorderType::Rounded))
+                    .style(Style::default().fg(if s.search_active { Color::Yellow } else { Color::DarkGray }));
+                f.render_widget(search_bar, split[0]);
+                split[1]
+            } else {
+                chunks[1]
+            };
+
+            // Newest first: iterate in reverse
+            let filtered: Vec<&ExportRecord> = s.recovered.iter().rev().filter(|r| {
+                if s.search_query.is_empty() {
+                    return true;
+                }
+                let q = s.search_query.to_lowercase();
+                r.hash.to_lowercase().contains(&q)
+                    || r.plaintext.to_lowercase().contains(&q)
+                    || r.algo.to_lowercase().contains(&q)
+            }).collect();
+
+            let rows: Vec<Row> = filtered.iter().map(|r| {
                 Row::new(vec![r.timestamp.clone(), r.algo.clone(), r.hash.clone(), r.plaintext.clone()]).style(Style::default().fg(Color::Green))
             }).collect();
+            let title = if s.search_query.is_empty() {
+                format!(" Recovered Database ({}) -- newest first ", s.recovered.len())
+            } else {
+                format!(" Recovered Database ({}/{} matched) ", filtered.len(), s.recovered.len())
+            };
             let widths = [Constraint::Percentage(15), Constraint::Percentage(15), Constraint::Percentage(35), Constraint::Percentage(35)];
             let table = Table::new(rows, widths)
                 .header(Row::new(vec!["Timestamp", "Algorithm", "Hash", "Plaintext"]).style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)))
-                .block(Block::default().title(format!(" Recovered Database ({}) ", s.recovered.len())).borders(Borders::ALL).border_type(BorderType::Rounded));
-            f.render_widget(table, chunks[1]);
+                .block(Block::default().title(title).borders(Borders::ALL).border_type(BorderType::Rounded));
+            f.render_widget(table, content_area);
         },
         3 => {
             let rpt = report::generate_report(s);
-            let text = report::render_text(&rpt);
+            let mut text = report::render_text(&rpt);
+            if s.overall_status != "Finished" {
+                text.insert_str(0, &format!("[Cascade still running: {}]\n\n", s.cascade_stage.as_deref().unwrap_or(&s.overall_status)));
+            }
             let paragraph = Paragraph::new(text)
                 .block(Block::default().title(" Post-Crack Analysis ").borders(Borders::ALL).border_type(BorderType::Rounded))
                 .style(Style::default().fg(Color::White));
@@ -141,7 +175,7 @@ pub fn draw_main_ui(f: &mut Frame, s: &CrackState, session_name: &Option<String>
         _ => {}
     }
 
-    let footer = Paragraph::new(" [1-5] Switch Tabs | [Q/Ctrl+C] Quit | [?] Help | [S] Force Save Session ")
+    let footer = Paragraph::new(" [1-5/Tab/Shift-Tab] Tabs | [/] Search | [E] Export | [Q/Ctrl+C] Quit | [?] Help | [S] Save ")
         .style(Style::default().fg(Color::DarkGray)).alignment(Alignment::Center);
     f.render_widget(footer, chunks[2]);
 
@@ -153,6 +187,9 @@ pub fn draw_main_ui(f: &mut Frame, s: &CrackState, session_name: &Option<String>
             Line::from(""),
             Line::from("Q / Ctrl+C : Gracefully terminate & exit"),
             Line::from("1-5        : Navigate interface tabs"),
+            Line::from("Tab/S-Tab  : Cycle tabs forward/backward"),
+            Line::from("/          : Search recovered hashes (on Recovered tab)"),
+            Line::from("E          : Export recovered hashes to crack-ng-export.csv"),
             Line::from("S          : Force save current session to ~/.crack-ng/sessions/"),
             Line::from("?          : Toggle this help menu"),
             Line::from(""),
@@ -286,6 +323,8 @@ pub async fn run_db_viewer(no_tui: bool, export_path: &Option<PathBuf>) -> Resul
     let mut session_idx: usize = 0;
     let mut recovered_scroll: usize = 0;
     let mut show_help = false;
+    let mut search_query = String::new();
+    let mut search_active = false;
 
     loop {
         terminal.draw(|f| {
@@ -413,26 +452,57 @@ pub async fn run_db_viewer(no_tui: bool, export_path: &Option<PathBuf>) -> Resul
                     }
                 }
                 2 => {
-                    // RECOVERED tab
-                    let visible_start = recovered_scroll;
-                    let visible_end = (recovered_scroll + (chunks[1].height as usize).saturating_sub(4)).min(all_recovered.len());
-                    let rows: Vec<Row> = all_recovered[visible_start..visible_end].iter().map(|r| {
+                    // RECOVERED tab -- newest first, with search
+                    let content_area = if search_active || !search_query.is_empty() {
+                        let split = Layout::default()
+                            .direction(Direction::Vertical)
+                            .constraints([Constraint::Length(3), Constraint::Min(5)].as_ref())
+                            .split(chunks[1]);
+                        let cursor_char = if search_active { "_" } else { "" };
+                        let search_bar = Paragraph::new(format!(" /{}{}", search_query, cursor_char))
+                            .block(Block::default().title(" Search (Esc to clear) ").borders(Borders::ALL).border_type(BorderType::Rounded))
+                            .style(Style::default().fg(if search_active { Color::Yellow } else { Color::DarkGray }));
+                        f.render_widget(search_bar, split[0]);
+                        split[1]
+                    } else {
+                        chunks[1]
+                    };
+
+                    let filtered: Vec<&ExportRecord> = all_recovered.iter().rev().filter(|r| {
+                        if search_query.is_empty() {
+                            return true;
+                        }
+                        let q = search_query.to_lowercase();
+                        r.hash.to_lowercase().contains(&q)
+                            || r.plaintext.to_lowercase().contains(&q)
+                            || r.algo.to_lowercase().contains(&q)
+                    }).collect();
+
+                    let page_height = (content_area.height as usize).saturating_sub(4);
+                    let visible_start = recovered_scroll.min(filtered.len().saturating_sub(1));
+                    let visible_end = (visible_start + page_height).min(filtered.len());
+                    let rows: Vec<Row> = filtered[visible_start..visible_end].iter().map(|r| {
                         Row::new(vec![r.timestamp.clone(), r.algo.clone(), r.hash.clone(), r.plaintext.clone()])
                             .style(Style::default().fg(Color::Green))
                     }).collect();
+                    let title = if search_query.is_empty() {
+                        format!(" Recovered Credentials ({} unique) -- newest first ", total_recovered)
+                    } else {
+                        format!(" Recovered Credentials ({}/{} matched) ", filtered.len(), total_recovered)
+                    };
                     let widths = [Constraint::Percentage(15), Constraint::Percentage(15), Constraint::Percentage(35), Constraint::Percentage(35)];
                     let table = Table::new(rows, widths)
                         .header(Row::new(vec!["Timestamp", "Algorithm", "Hash", "Plaintext"])
                             .style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)))
                         .block(Block::default()
-                            .title(format!(" Recovered Credentials ({} unique) -- Up/Down to scroll ", total_recovered))
+                            .title(title)
                             .borders(Borders::ALL).border_type(BorderType::Rounded));
-                    f.render_widget(table, chunks[1]);
+                    f.render_widget(table, content_area);
                 }
                 _ => {}
             }
 
-            let footer = Paragraph::new(" [1-3] Tabs | [Up/Down] Navigate | [E] Export | [?] Help | [Q] Quit ")
+            let footer = Paragraph::new(" [1-3/Tab/Shift-Tab] Tabs | [/] Search | [Up/Down] Navigate | [E] Export | [?] Help | [Q] Quit ")
                 .style(Style::default().fg(Color::DarkGray)).alignment(Alignment::Center);
             f.render_widget(footer, chunks[2]);
 
@@ -443,6 +513,8 @@ pub async fn run_db_viewer(no_tui: bool, export_path: &Option<PathBuf>) -> Resul
                     Line::from(Span::styled("Keyboard Shortcuts", Style::default().add_modifier(Modifier::BOLD))),
                     Line::from(""),
                     Line::from("1-3        : Switch tabs (Home / Sessions / Recovered)"),
+                    Line::from("Tab/S-Tab  : Cycle tabs forward/backward"),
+                    Line::from("/          : Search recovered hashes (on Recovered tab)"),
                     Line::from("Up / Down  : Navigate session list or scroll recovered"),
                     Line::from("PgUp/PgDn  : Scroll recovered by page"),
                     Line::from("E          : Export all recovered to crack-ng-export.csv"),
@@ -466,10 +538,57 @@ pub async fn run_db_viewer(no_tui: bool, export_path: &Option<PathBuf>) -> Resul
                     show_help = false;
                     continue;
                 }
+
+                // Search input mode
+                if search_active {
+                    match key.code {
+                        KeyCode::Esc => {
+                            search_active = false;
+                            search_query.clear();
+                            recovered_scroll = 0;
+                        }
+                        KeyCode::Enter => {
+                            search_active = false;
+                        }
+                        KeyCode::Backspace => {
+                            search_query.pop();
+                            recovered_scroll = 0;
+                            if search_query.is_empty() {
+                                search_active = false;
+                            }
+                        }
+                        KeyCode::Char(c) => {
+                            search_query.push(c);
+                            recovered_scroll = 0;
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+
                 match key.code {
-                    KeyCode::Char('q') | KeyCode::Esc => break,
+                    KeyCode::Char('q') => break,
+                    KeyCode::Esc => {
+                        if !search_query.is_empty() {
+                            search_query.clear();
+                            recovered_scroll = 0;
+                        } else {
+                            break;
+                        }
+                    }
                     KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
                     KeyCode::Char('?') => show_help = !show_help,
+                    KeyCode::Tab => {
+                        active_tab = if active_tab >= 2 { 0 } else { active_tab + 1 };
+                    }
+                    KeyCode::BackTab => {
+                        active_tab = if active_tab == 0 { 2 } else { active_tab - 1 };
+                    }
+                    KeyCode::Char('/') if active_tab == 2 => {
+                        search_active = true;
+                        search_query.clear();
+                        recovered_scroll = 0;
+                    }
                     KeyCode::Char('1') => active_tab = 0,
                     KeyCode::Char('2') => active_tab = 1,
                     KeyCode::Char('3') => active_tab = 2,

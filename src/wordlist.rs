@@ -76,9 +76,10 @@ fn scan_directory(dir: &PathBuf, wordlists: &mut Vec<WordlistInfo>) {
                 if !entry.is_file() {
                     continue;
                 }
-                // Skip tiny files (< 100 bytes) and huge files we already found
+                // Skip tiny files (< 10KB) -- filters out User-Agent fragments,
+                // single-entry credential lists, and other non-password-list files.
                 if let Ok(meta) = entry.metadata() {
-                    if meta.len() < 100 {
+                    if meta.len() < 10_000 {
                         continue;
                     }
                     let name = entry
