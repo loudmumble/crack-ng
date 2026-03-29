@@ -2,11 +2,13 @@
 
 ## Project Overview
 
-Rust CLI tool that orchestrates Hashcat and John the Ripper for automated hash cracking. Single binary, single source file, ratatui TUI.
+Rust CLI tool that orchestrates Hashcat and John the Ripper for automated hash cracking. Single binary, multi-module (~4300 lines), ratatui TUI. Identifies 62 hash types, auto-tunes GPU parameters.
 
 ## Key Files
 
-- `src/main.rs` -- All application code (~760 lines). Hash signatures, TUI, orchestrator, session management, DB viewer, export.
+- `src/main.rs` -- Entry point, arg merging, --identify mode, binary file detection (~810 lines).
+- `src/state.rs` -- Args struct, 62-type hash signature table, job/state structs.
+- `src/engine.rs` -- GPU detection, optimized params, Hashcat/JtR orchestration (~980 lines).
 - `Cargo.toml` -- Dependencies: clap, ratatui, crossterm, tokio, serde, csv, anyhow, tempfile, chrono, home, regex, lazy_static.
 
 ## Build
@@ -18,9 +20,9 @@ cargo check   # Fast type-check without codegen
 
 ## Architecture
 
-- **SIGNATURES** (lazy_static vec) -- Priority-ordered regex table for hash identification. Order is critical: specific patterns before generic hex patterns. `iter().find()` returns first match.
-- **run_orchestrator()** -- Async job runner. Iterates job queue, spawns Hashcat/JtR processes, streams output via tokio async readers.
-- **TUI** -- ratatui + crossterm. Three tabs: Dashboard, Job Queue, Recovered. 150ms poll loop.
+- **SIGNATURES** (lazy_static vec, 62 entries) -- Priority-ordered regex table for hash identification. Order is critical: specific patterns before generic hex patterns. `iter().find()` returns first match. Supports positional args (`crack-ng hashes.txt wordlist.txt`).
+- **run_orchestrator()** -- Async job runner. Iterates job queue, spawns Hashcat/JtR processes, streams output via tokio async readers. Uses tab separator for hashcat output to handle colon-containing hash formats.
+- **TUI** -- ratatui + crossterm. Five tabs: Dashboard, Jobs, Recovered, Report, Strategy. 150ms poll loop.
 - **Sessions** -- Saved to `~/.crack-ng/sessions/<name>/`. Hash files are copied into session dir so they survive /tmp cleanup. JSON serialization via serde. Legacy flat `.json` format still readable.
 - **DB Viewer** -- Launched without `-H` flag. Aggregates recovered hashes across all sessions.
 

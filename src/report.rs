@@ -1,4 +1,3 @@
-use crate::mask::analyze_cracked_passwords;
 use crate::state::CrackState;
 use std::collections::HashMap;
 
@@ -143,8 +142,6 @@ fn compute_base_words(plaintexts: &[String]) -> Vec<(String, usize)> {
 }
 
 fn compute_mask_frequency(plaintexts: &[String]) -> Vec<(String, usize)> {
-    let masks = analyze_cracked_passwords(plaintexts);
-    // Re-count actual frequency
     let mut freq: HashMap<String, usize> = HashMap::new();
     for pw in plaintexts {
         let mask = pw
@@ -166,8 +163,6 @@ fn compute_mask_frequency(plaintexts: &[String]) -> Vec<(String, usize)> {
     let mut sorted: Vec<(String, usize)> = freq.into_iter().collect();
     sorted.sort_by(|a, b| b.1.cmp(&a.1));
     sorted.truncate(15);
-    // Make sure masks from analyze_cracked_passwords are also returned for cascade use
-    let _ = masks;
     sorted
 }
 
@@ -231,6 +226,14 @@ fn compute_policy_stats(plaintexts: &[String]) -> PolicyStats {
     }
 }
 
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
 pub fn render_html(report: &CrackReport) -> String {
     let mut html = String::new();
 
@@ -273,7 +276,7 @@ pub fn render_html(report: &CrackReport) -> String {
         let bar_width = (algo.rate * 2.0).min(200.0);
         html.push_str(&format!(
             "<tr><td>{}</td><td>{}</td><td>{}</td><td>{:.1}%</td><td><div class=\"bar\" style=\"width:{}px\"></div></td></tr>\n",
-            algo.name, algo.total, algo.cracked, algo.rate, bar_width));
+            html_escape(&algo.name), algo.total, algo.cracked, algo.rate, bar_width));
     }
     html.push_str("</table>\n");
 
@@ -296,7 +299,7 @@ pub fn render_html(report: &CrackReport) -> String {
     // Top base words
     html.push_str("<h2>Top Base Words</h2>\n<table>\n<tr><th>Word</th><th>Count</th></tr>\n");
     for (word, count) in &report.top_base_words {
-        html.push_str(&format!("<tr><td>{}</td><td>{}</td></tr>\n", word, count));
+        html.push_str(&format!("<tr><td>{}</td><td>{}</td></tr>\n", html_escape(word), count));
     }
     html.push_str("</table>\n");
 
@@ -307,7 +310,7 @@ pub fn render_html(report: &CrackReport) -> String {
     for (mask, count) in &report.top_masks {
         html.push_str(&format!(
             "<tr><td><code>{}</code></td><td>{}</td></tr>\n",
-            mask, count
+            html_escape(mask), count
         ));
     }
     html.push_str("</table>\n");
