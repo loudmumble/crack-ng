@@ -71,6 +71,9 @@ pub fn draw_main_ui(f: &mut Frame, s: &CrackState, session_name: &Option<String>
                     active_job_txt.push(Line::from(vec![Span::styled("Engine:      ", Style::default().fg(Color::DarkGray)), Span::styled(&j.engine_used, Style::default().fg(Color::LightBlue))]));
                     active_job_txt.push(Line::from(vec![Span::styled("Job Status:  ", Style::default().fg(Color::DarkGray)), Span::styled(&j.status, Style::default().fg(Color::Yellow))]));
                     active_job_txt.push(Line::from(vec![Span::styled("Speed:       ", Style::default().fg(Color::DarkGray)), Span::raw(&j.speed)]));
+                    if j.eta != "-" {
+                        active_job_txt.push(Line::from(vec![Span::styled("ETA:         ", Style::default().fg(Color::DarkGray)), Span::raw(&j.eta)]));
+                    }
 
                     let pct = if j.total_hashes > 0 { (j.cracked as f64 / j.total_hashes as f64) * 100.0 } else { 0.0 };
                     active_job_txt.push(Line::from(vec![Span::styled("Job Cracked: ", Style::default().fg(Color::DarkGray)), Span::raw(format!("{}/{} ({:.1}%)", j.cracked, j.total_hashes, pct))]));
@@ -94,6 +97,15 @@ pub fn draw_main_ui(f: &mut Frame, s: &CrackState, session_name: &Option<String>
         1 => {
             let rows: Vec<Row> = s.jobs.iter().map(|j| {
                 let pct = if j.total_hashes > 0 { (j.cracked as f64 / j.total_hashes as f64) * 100.0 } else { 0.0 };
+                let style = if j.status == "Cracking" || j.status.starts_with("Cascade:") {
+                    Style::default().fg(Color::Yellow)
+                } else if j.status == "Complete" {
+                    Style::default().fg(Color::Green)
+                } else if j.status == "Exhausted" || j.status.contains("Skipped") {
+                    Style::default().fg(Color::DarkGray)
+                } else {
+                    Style::default()
+                };
                 Row::new(vec![
                     j.algo_name.clone(),
                     j.engine_used.clone(),
@@ -101,11 +113,12 @@ pub fn draw_main_ui(f: &mut Frame, s: &CrackState, session_name: &Option<String>
                     format!("{:.1}%", pct),
                     j.status.clone(),
                     j.speed.clone(),
-                ]).style(if j.status == "Cracking" { Style::default().fg(Color::Yellow) } else if j.status == "Complete" { Style::default().fg(Color::Green) } else if j.status == "Exhausted" || j.status.contains("Skipped") { Style::default().fg(Color::DarkGray) } else { Style::default() })
+                    j.eta.clone(),
+                ]).style(style)
             }).collect();
-            let widths = [Constraint::Percentage(25), Constraint::Percentage(15), Constraint::Percentage(15), Constraint::Percentage(15), Constraint::Percentage(15), Constraint::Percentage(15)];
+            let widths = [Constraint::Percentage(22), Constraint::Percentage(13), Constraint::Percentage(10), Constraint::Percentage(10), Constraint::Percentage(15), Constraint::Percentage(17), Constraint::Percentage(13)];
             let table = Table::new(rows, widths)
-                .header(Row::new(vec!["Algorithm", "Engine", "Total Hashes", "Cracked", "Status", "Speed"]).style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)))
+                .header(Row::new(vec!["Algorithm", "Engine", "Hashes", "Cracked", "Status", "Speed", "ETA"]).style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)))
                 .block(Block::default().title(format!(" Batch Queue ({} Jobs) ", s.jobs.len())).borders(Borders::ALL).border_type(BorderType::Rounded));
             f.render_widget(table, chunks[1]);
         },
@@ -154,7 +167,12 @@ pub fn draw_main_ui(f: &mut Frame, s: &CrackState, session_name: &Option<String>
             let text = if let Some((_, cached)) = &s.cached_report_text {
                 let mut t = cached.clone();
                 if s.overall_status != "Finished" {
-                    t.insert_str(0, &format!("[Cascade still running: {}]\n\n", s.cascade_stage.as_deref().unwrap_or(&s.overall_status)));
+                    let status_label = if let Some(stage) = &s.cascade_stage {
+                        format!("[Cascade running: {}]", stage)
+                    } else {
+                        format!("[Status: {}]", s.overall_status)
+                    };
+                    t.insert_str(0, &format!("{}\n\n", status_label));
                 }
                 t
             } else {

@@ -504,10 +504,11 @@ async fn main() -> Result<()> {
     loop {
         let s = {
             let mut st = state.lock().await;
-            // Refresh report cache only when recovered count changes
-            let current_count = st.recovered.len();
-            let needs_refresh = st.cached_report_text.as_ref().is_none_or(|(c, _)| *c != current_count);
-            if needs_refresh && st.active_tab == 3 {
+            // Regenerate report when viewing tab 3. This is cheap (vector
+            // iteration + math) and ensures duration/stats stay in sync with
+            // the Dashboard uptime and other live fields.
+            if st.active_tab == 3 {
+                let current_count = st.recovered.len();
                 let rpt = report::generate_report(&st);
                 let text = report::render_text(&rpt);
                 st.cached_report_text = Some((current_count, text));

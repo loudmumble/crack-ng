@@ -163,6 +163,21 @@ fn parse_hashcat_line(
     false
 }
 
+/// Format a hash speed into human-readable units (H/s, kH/s, MH/s, GH/s, TH/s).
+fn format_speed(hashes_per_sec: u64) -> String {
+    if hashes_per_sec >= 1_000_000_000_000 {
+        format!("{:.1} TH/s", hashes_per_sec as f64 / 1_000_000_000_000.0)
+    } else if hashes_per_sec >= 1_000_000_000 {
+        format!("{:.1} GH/s", hashes_per_sec as f64 / 1_000_000_000.0)
+    } else if hashes_per_sec >= 1_000_000 {
+        format!("{:.1} MH/s", hashes_per_sec as f64 / 1_000_000.0)
+    } else if hashes_per_sec >= 1_000 {
+        format!("{:.1} kH/s", hashes_per_sec as f64 / 1_000.0)
+    } else {
+        format!("{} H/s", hashes_per_sec)
+    }
+}
+
 fn parse_hashcat_status_json(s: &mut CrackState, line: &str, job_idx: usize) {
     // Lightweight JSON parsing without pulling in a full JSON parser for status.
     // hashcat --status-json emits: {"session":"...","guess":{},"status":3,
@@ -177,7 +192,7 @@ fn parse_hashcat_status_json(s: &mut CrackState, line: &str, job_idx: usize) {
         .filter_map(|s| s.parse::<u64>().ok())
         .sum();
     if total_speed > 0 {
-        s.jobs[job_idx].speed = format!("{} H/s", total_speed);
+        s.jobs[job_idx].speed = format_speed(total_speed);
     }
 
     // Extract progress for ETA
@@ -251,8 +266,8 @@ fn extract_all_json_fields<'a>(json: &'a str, key: &str) -> Vec<&'a str> {
 fn parse_jtr_line(
     s: &mut CrackState,
     line: &str,
-    job_idx: usize,
-    algo_name: &str,
+    _job_idx: usize,
+    _algo_name: &str,
 ) -> bool {
     // Skip JtR informational/status lines
     if line.contains("Loaded")
@@ -270,27 +285,97 @@ fn parse_jtr_line(
         return false;
     }
 
-    // Cracked hash output: hash:plaintext
-    if line.contains(':') {
-        let parts: Vec<&str> = line.splitn(2, ':').collect();
-        if parts.len() == 2 && !parts[0].is_empty() && !parts[0].contains(' ') {
-            let record = ExportRecord {
-                hash: parts[0].to_string(),
-                plaintext: parts[1].to_string(),
-                algo: algo_name.to_string(),
-                timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-            };
-            if s.insert_recovered(record) {
-                s.jobs[job_idx].cracked += 1;
-                return true;
+    // JtR real-time cracked output: "password     (username)" or just "password"
+    // The password is left-aligned, optionally followed by spaces and (username).
+    // We detect this by looking for the (username) suffix pattern.
+    // Note: JtR's real-time output doesn't include the hash, so we record a
+    // placeholder. The definitive results are harvested via `john --show` after
+    // the child process exits (see harvest_jtr_results).
+    if line.ends_with(')') {
+        if let Some(paren_start) = line.rfind('(') {
+            let password = line[..paren_start].trim_end();
+            if !password.is_empty() && !password.contains("DONE") && !password.contains("Session") {
+                // This is a real-time crack notification; log it but don't add to
+                // recovered -- harvest_jtr_results will capture the definitive
+                // hash:password mapping after JtR exits.
+                s.push_log(format!("[+] JtR cracked: {} ({})", password, &line[paren_start + 1..line.len() - 1]));
+                return false;
             }
         }
-        return false;
     }
 
-    // Generic log line
-    s.push_log(line.to_string());
+    // Generic log line (skip empty lines and lines that look like status summaries)
+    if !line.trim().is_empty() {
+        s.push_log(line.to_string());
+    }
     false
+}
+
+/// Harvest cracked results from JtR by running `john --show` after execution.
+/// This is the definitive way to get hash:password mappings from JtR, since its
+/// real-time stdout format doesn't include the original hash.
+fn harvest_jtr_results(
+    s: &mut CrackState,
+    job_idx: usize,
+    hash_file: &str,
+    jtr_format: Option<&str>,
+    algo_name: &str,
+) {
+    let mut cmd = std::process::Command::new("john");
+    if let Some(fmt) = jtr_format {
+        cmd.arg(format!("--format={}", fmt));
+    }
+    cmd.arg("--show");
+    cmd.arg(hash_file);
+
+    let output = match cmd.output() {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
+        Ok(o) => {
+            let stderr = String::from_utf8_lossy(&o.stderr);
+            s.push_log(format!("[!] JtR --show failed: {}", stderr.lines().next().unwrap_or("")));
+            return;
+        }
+        Err(e) => {
+            s.push_log(format!("[!] JtR --show exec failed: {}", e));
+            return;
+        }
+    };
+
+    let before = s.jobs[job_idx].cracked;
+    for line in output.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        // Skip JtR summary line: "N password hashes cracked, M left"
+        if line.contains("password hash") {
+            continue;
+        }
+        // JtR --show format: the password is the LAST colon-separated field.
+        // Use rfind to handle hashes that contain colons.
+        if let Some(sep_pos) = line.rfind(':') {
+            let hash_part = &line[..sep_pos];
+            let plain_part = &line[sep_pos + 1..];
+            if !hash_part.is_empty() && !plain_part.is_empty() {
+                let record = ExportRecord {
+                    hash: hash_part.to_string(),
+                    plaintext: plain_part.to_string(),
+                    algo: algo_name.to_string(),
+                    timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                };
+                if s.insert_recovered(record) {
+                    s.jobs[job_idx].cracked += 1;
+                }
+            }
+        }
+    }
+    let harvested = s.jobs[job_idx].cracked - before;
+    if harvested > 0 {
+        s.push_log(format!(
+            "[+] Harvested {} cracked hashes from JtR for {}",
+            harvested, algo_name
+        ));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -433,6 +518,11 @@ pub async fn run_orchestrator(args: &Args, state: Arc<Mutex<CrackState>>) {
         ));
     }
 
+    {
+        let mut s = state.lock().await;
+        s.overall_status = "Cracking".to_string();
+    }
+
     for i in 0..num_jobs {
         {
             let mut s = state.lock().await;
@@ -511,11 +601,33 @@ pub async fn run_orchestrator(args: &Args, state: Arc<Mutex<CrackState>>) {
 
         if let Some(exit_code) = success {
             let mut s = state.lock().await;
-            // Hashcat exit codes: 0=cracked, 1=exhausted, 2=aborted, other=error
-            s.jobs[i].status = match exit_code {
-                0 => "Complete".to_string(),
-                1 => "Exhausted".to_string(),
-                _ => format!("Failed (exit {})", exit_code),
+            // Harvest JtR results via --show (JtR doesn't emit hash:password in real-time)
+            if !is_hashcat {
+                harvest_jtr_results(
+                    &mut s,
+                    i,
+                    &job.hash_file_path,
+                    job.jtr_format.as_deref(),
+                    &job.algo_name,
+                );
+            }
+            s.jobs[i].status = if is_hashcat {
+                // Hashcat exit codes: 0=cracked, 1=exhausted, 2=aborted, other=error
+                match exit_code {
+                    0 => "Complete".to_string(),
+                    1 => "Exhausted".to_string(),
+                    _ => format!("Failed (exit {})", exit_code),
+                }
+            } else {
+                // JtR exit codes: 0=success (cracked or exhausted), 1+=error
+                match exit_code {
+                    0 => if s.jobs[i].cracked > 0 {
+                        "Complete".to_string()
+                    } else {
+                        "Exhausted".to_string()
+                    },
+                    _ => format!("Failed (exit {})", exit_code),
+                }
             };
             s.push_log(format!("[*] Batch job {} finished.", i + 1));
         }
@@ -554,6 +666,11 @@ pub async fn run_cascade_orchestrator(
             "[*] GPU: {} ({} MB) -- workload: {}, optimized kernels: on",
             hw.gpu_name, hw.gpu_memory_mb, hw.workload_profile
         ));
+    }
+
+    {
+        let mut s = state.lock().await;
+        s.overall_status = "Cascade Running".to_string();
     }
 
     // Resume from the last completed stage if restoring a session
@@ -649,18 +766,38 @@ pub async fn run_cascade_orchestrator(
                     let before = s.jobs[i].cracked;
                     for line in text.lines() {
                         let line = line.trim();
-                        if line.contains(sep) {
+                        if line.is_empty() {
+                            continue;
+                        }
+                        // Skip JtR summary line: "N password hashes cracked, M left"
+                        if line.contains("password hash") {
+                            continue;
+                        }
+                        if !line.contains(sep) {
+                            continue;
+                        }
+                        // Hashcat uses tab separator (unambiguous). JtR uses ':' where
+                        // the password is the LAST field -- use rfind to handle
+                        // hashes that contain colons (NetNTLMv2, shadow, etc.).
+                        let (hash_part, plain_part) = if sep == HASHCAT_SEPARATOR {
                             let parts: Vec<&str> = line.splitn(2, sep).collect();
-                            if parts.len() == 2 && !parts[0].is_empty() {
-                                let record = ExportRecord {
-                                    hash: parts[0].to_string(),
-                                    plaintext: parts[1].to_string(),
-                                    algo: algo_name.clone(),
-                                    timestamp: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-                                };
-                                if s.insert_recovered(record) {
-                                    s.jobs[i].cracked += 1;
-                                }
+                            if parts.len() == 2 { (parts[0], parts[1]) } else { continue }
+                        } else {
+                            if let Some(pos) = line.rfind(sep) {
+                                (&line[..pos], &line[pos + 1..])
+                            } else {
+                                continue
+                            }
+                        };
+                        if !hash_part.is_empty() {
+                            let record = ExportRecord {
+                                hash: hash_part.to_string(),
+                                plaintext: plain_part.to_string(),
+                                algo: algo_name.clone(),
+                                timestamp: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                            };
+                            if s.insert_recovered(record) {
+                                s.jobs[i].cracked += 1;
                             }
                         }
                     }
@@ -673,6 +810,11 @@ pub async fn run_cascade_orchestrator(
                         ));
                     }
                 }
+            }
+            // Record completed stage for session resume
+            {
+                let mut s = state.lock().await;
+                s.cascade_completed_idx = stage_idx + 1;
             }
             stage_idx += 1;
             continue;
@@ -720,20 +862,42 @@ pub async fn run_cascade_orchestrator(
                 )
                 .await;
 
-                // Single lock: log result + check if fully cracked
+                // Single lock: harvest JtR results + log + check if fully cracked
                 let all_cracked = {
                     let mut s = state.lock().await;
+                    // Harvest JtR results via --show (JtR doesn't emit hash:password in real-time)
+                    if !is_hashcat {
+                        let hash_file = s.jobs[i].hash_file_path.clone();
+                        let jtr_fmt = s.jobs[i].jtr_format.clone();
+                        harvest_jtr_results(
+                            &mut s,
+                            i,
+                            &hash_file,
+                            jtr_fmt.as_deref(),
+                            &algo_name,
+                        );
+                    }
                     if let Some(exit_code) = success {
-                        match exit_code {
-                            0 => {} // cracked successfully
-                            1 => s.push_log(format!(
-                                "[*] Attack '{}' exhausted for job {}",
-                                attack_label, i + 1
-                            )),
-                            _ => s.push_log(format!(
-                                "[!] Attack '{}' failed (exit {}) for job {}",
-                                attack_label, exit_code, i + 1
-                            )),
+                        if is_hashcat {
+                            match exit_code {
+                                0 => {} // cracked successfully
+                                1 => s.push_log(format!(
+                                    "[*] Attack '{}' exhausted for job {}",
+                                    attack_label, i + 1
+                                )),
+                                _ => s.push_log(format!(
+                                    "[!] Attack '{}' failed (exit {}) for job {}",
+                                    attack_label, exit_code, i + 1
+                                )),
+                            }
+                        } else {
+                            // JtR: 0=success, 1+=error
+                            if exit_code != 0 {
+                                s.push_log(format!(
+                                    "[!] Attack '{}' failed (exit {}) for job {}",
+                                    attack_label, exit_code, i + 1
+                                ));
+                            }
                         }
                     }
                     s.jobs[i].cracked >= s.jobs[i].total_hashes
@@ -760,6 +924,23 @@ pub async fn run_cascade_orchestrator(
                     "[+] Adaptive cascade: injected {} dynamic mask patterns from cracked passwords",
                     new_count
                 ));
+                // Rebuild cascade plan to reflect injected stages in Strategy tab
+                s.cascade_plan = config
+                    .stages
+                    .iter()
+                    .enumerate()
+                    .map(|(i, stage)| format!("Stage {}: {}", i + 1, describe_stage(stage)))
+                    .collect();
+                // Update cascade_stage total to match new stage count
+                if let Some(ref mut cs) = s.cascade_stage {
+                    let current_label = describe_stage(&config.stages[stage_idx]);
+                    *cs = format!(
+                        "Stage {}/{}: {}",
+                        stage_idx + 1,
+                        config.stages.len(),
+                        current_label
+                    );
+                }
             }
         }
 
