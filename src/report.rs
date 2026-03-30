@@ -103,30 +103,18 @@ pub fn generate_report(state: &CrackState) -> CrackReport {
     // Policy compliance
     let policy_compliance = compute_policy_stats(&plaintexts);
 
-    // Stage-level ETA from attack progress
+    // ETA: use hashcat/john's own real-time ETA + attack progress counter
     let eta = if state.overall_status != "Finished" {
-        let (done, total, last_ts) = state.stage_attack_progress;
-        // Find current stage start time
-        let stage_start = state.stage_times.iter()
-            .rposition(|t| t.0 > 0 && t.1.is_none())
-            .and_then(|idx| state.stage_times.get(idx))
-            .map(|t| t.0);
-
-        if let Some(start) = stage_start {
-            if done > 0 && total > done && last_ts > start {
-                // Use time of COMPLETED attacks only (last_ts - start), not live clock
-                let completed_elapsed = last_ts - start;
-                let per_attack = completed_elapsed as f64 / done as f64;
-                let remaining = (per_attack * (total - done) as f64) as i64;
-                let h = remaining / 3600;
-                let m = (remaining % 3600) / 60;
-                let s = remaining % 60;
-                Some(format!("~{:02}:{:02}:{:02} ({}/{})", h, m, s, done, total))
-            } else {
-                None
-            }
-        } else {
-            None
+        let (done, total, _) = state.stage_attack_progress;
+        let job_eta = state.active_job_idx
+            .and_then(|idx| state.jobs.get(idx))
+            .map(|j| j.eta.clone())
+            .filter(|e| e != "-");
+        match (job_eta, total > 0) {
+            (Some(e), true) => Some(format!("{} (attack {}/{})", e, done + 1, total)),
+            (Some(e), false) => Some(e),
+            (None, true) if done < total => Some(format!("attack {}/{}", done + 1, total)),
+            _ => None,
         }
     } else {
         None

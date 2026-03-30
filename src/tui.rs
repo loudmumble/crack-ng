@@ -215,8 +215,12 @@ pub fn draw_main_ui(f: &mut Frame, s: &CrackState, session_name: &Option<String>
                     .and_then(|cs| cs.split('/').next())
                     .and_then(|s| s.trim_start_matches("Stage ").parse::<usize>().ok());
 
-                // Compute stage-level ETA from attack progress
-                let (attacks_done, attacks_total, last_completion_ts) = s.stage_attack_progress;
+                // Get attack progress and hashcat's real-time ETA
+                let (attacks_done, attacks_total, _) = s.stage_attack_progress;
+                let active_job_eta = s.active_job_idx
+                    .and_then(|idx| s.jobs.get(idx))
+                    .map(|j| j.eta.clone())
+                    .filter(|e| e != "-");
 
                 let rows: Vec<Row> = s.cascade_plan.iter().enumerate().map(|(i, entry)| {
                     let is_current = current_stage_num.is_some_and(|n| n == i + 1);
@@ -236,19 +240,15 @@ pub fn draw_main_ui(f: &mut Frame, s: &CrackState, session_name: &Option<String>
                                 let elapsed = end_ts - start;
                                 format!("  ({})", format_duration_short(elapsed))
                             } else if is_current && s.overall_status != "Finished" {
-                                // Active stage: show elapsed + stage ETA from attack progress
+                                // Active stage: elapsed + progress + hashcat's real-time ETA
                                 let elapsed = Local::now().timestamp() - start;
                                 let progress_str = if attacks_total > 0 {
-                                    format!(" [{}/{}]", attacks_done, attacks_total)
+                                    format!(" [{}/{}]", attacks_done + 1, attacks_total)
                                 } else {
                                     String::new()
                                 };
-                                let eta_str = if attacks_done > 0 && attacks_total > attacks_done && last_completion_ts > *start {
-                                    // Use time of completed attacks only (not inflated by in-progress attack)
-                                    let completed_elapsed = last_completion_ts - start;
-                                    let per_attack = completed_elapsed as f64 / attacks_done as f64;
-                                    let remaining = (per_attack * (attacks_total - attacks_done) as f64) as i64;
-                                    format!(", ~{}remaining", format_duration_short(remaining))
+                                let eta_str = if let Some(eta) = &active_job_eta {
+                                    format!(", ETA: {}", eta)
                                 } else {
                                     String::new()
                                 };
