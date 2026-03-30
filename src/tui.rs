@@ -246,11 +246,14 @@ pub fn draw_main_ui(f: &mut Frame, s: &CrackState, session_name: &Option<String>
                                 } else {
                                     String::new()
                                 };
-                                // Stage ETA = current attack remaining + avg_per_attack * future_attacks
+                                // Stage ETA = avg * remaining_attacks - time_into_current_attack
+                                // This decreases in real-time because time_into_current grows every frame
+                                let now = Local::now().timestamp();
                                 let stage_eta = if attacks_done > 0 && attacks_total > 0 && last_completion_ts > *start {
-                                    let avg_per_attack = (last_completion_ts - start) as f64 / attacks_done as f64;
-                                    let future_attacks = attacks_total.saturating_sub(attacks_done + 1);
-                                    let remaining = current_attack_eta as f64 + avg_per_attack * future_attacks as f64;
+                                    let avg = (last_completion_ts - start) as f64 / attacks_done as f64;
+                                    let remaining_attacks = attacks_total - attacks_done;
+                                    let time_into_current = (now - last_completion_ts) as f64;
+                                    let remaining = (avg * remaining_attacks as f64 - time_into_current).max(0.0);
                                     format!(", ~{}left", format_duration_short(remaining as i64))
                                 } else if current_attack_eta > 0 {
                                     format!(", ~{}left", format_duration_short(current_attack_eta))

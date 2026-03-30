@@ -103,27 +103,25 @@ pub fn generate_report(state: &CrackState) -> CrackReport {
     // Policy compliance
     let policy_compliance = compute_policy_stats(&plaintexts);
 
-    // Stage-level ETA: current attack remaining + avg * future attacks
+    // Stage ETA = avg * remaining_attacks - time_into_current_attack
     let eta = if state.overall_status != "Finished" {
         let (done, total, last_ts) = state.stage_attack_progress;
-        let current_eta = state.active_job_idx
-            .and_then(|idx| state.jobs.get(idx))
-            .map(|j| j.eta_seconds)
-            .unwrap_or(0);
         let stage_start = state.stage_times.iter()
             .rposition(|t| t.0 > 0 && t.1.is_none())
             .and_then(|idx| state.stage_times.get(idx))
             .map(|t| t.0);
 
         if let Some(start) = stage_start {
+            let now = chrono::Local::now().timestamp();
             let remaining = if done > 0 && total > 0 && last_ts > start {
                 let avg = (last_ts - start) as f64 / done as f64;
-                let future = total.saturating_sub(done + 1) as f64;
-                (current_eta as f64 + avg * future) as i64
+                let remaining_attacks = (total - done) as f64;
+                let time_into_current = (now - last_ts) as f64;
+                (avg * remaining_attacks - time_into_current).max(0.0) as i64
             } else {
-                current_eta
+                0
             };
-            if remaining > 0 || total > 0 {
+            if remaining > 0 {
                 let h = remaining / 3600;
                 let m = (remaining % 3600) / 60;
                 let s = remaining % 60;
@@ -132,6 +130,8 @@ pub fn generate_report(state: &CrackState) -> CrackReport {
                 } else {
                     Some(format!("{:02}:{:02}:{:02}", h, m, s))
                 }
+            } else if total > 0 && done < total {
+                Some(format!("<1s (attack {}/{})", done + 1, total))
             } else {
                 None
             }
