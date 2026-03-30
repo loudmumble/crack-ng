@@ -225,15 +225,11 @@ fn parse_hashcat_status_json(s: &mut CrackState, line: &str, job_idx: usize) {
             }
         }
     }
-    // Debug: log if we couldn't parse ETA (remove once confirmed working)
-    if s.jobs[job_idx].eta_seconds == 0 && total_speed > 0 {
-        let has_progress = line.contains("\"progress\"");
-        let has_bracket = line.contains("[");
-        s.push_log(format!(
-            "[dbg] ETA parse: speed={}, has_progress={}, has_bracket={}, line_len={}",
-            total_speed, has_progress, has_bracket, line.len()
-        ));
-    }
+    // Debug: always log ETA result (remove once confirmed working)
+    s.push_log(format!(
+        "[dbg] eta_seconds={}, eta={}, speed={}",
+        s.jobs[job_idx].eta_seconds, s.jobs[job_idx].eta, total_speed
+    ));
 
     // Extract max GPU temp across all devices
     let max_temp: Option<u64> = extract_all_json_fields(line, "\"temp\"")
