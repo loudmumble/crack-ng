@@ -236,13 +236,6 @@ fn parse_hashcat_status_json(s: &mut CrackState, line: &str, job_idx: usize) {
     }
 }
 
-/// Extract a numeric value after the given key from a JSON string.
-/// Handles both `"key":123` and `"key": 123` patterns.
-/// Returns the FIRST occurrence (use extract_all_json_fields for multi-device).
-fn extract_json_field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
-    extract_json_field_at(json, key, 0)
-}
-
 fn extract_json_field_at<'a>(json: &'a str, key: &str, start: usize) -> Option<&'a str> {
     let search_str = &json[start..];
     let pos = search_str.find(key)?;
