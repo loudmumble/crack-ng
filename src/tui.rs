@@ -285,7 +285,7 @@ pub fn draw_main_ui(f: &mut Frame, s: &CrackState, session_name: &Option<String>
         _ => {}
     }
 
-    let footer = Paragraph::new(" [1-5/Tab] Tabs | [P] Pause | [N] Skip | [/] Search | [E] Export | [S] Save | [?] Help | [Q] Quit ")
+    let footer = Paragraph::new(" [1-5/Tab] Tabs | [P] Pause | [S] Skip Stage | [/] Search | [E] Export | [?] Help | [Q] Quit ")
         .style(Style::default().fg(Color::DarkGray)).alignment(Alignment::Center);
     f.render_widget(footer, chunks[2]);
 
@@ -300,9 +300,8 @@ pub fn draw_main_ui(f: &mut Frame, s: &CrackState, session_name: &Option<String>
             Line::from("Tab/S-Tab  : Cycle tabs forward/backward"),
             Line::from("/          : Search recovered hashes (on Recovered tab)"),
             Line::from("P          : Pause / Resume cracking (between attacks)"),
-            Line::from("N          : Skip current cascade stage (advance to next)"),
+            Line::from("S          : Skip current cascade stage (advance to next)"),
             Line::from("E          : Export recovered hashes to crack-ng-export.csv"),
-            Line::from("S          : Force save current session to ~/.crack-ng/sessions/"),
             Line::from("?          : Toggle this help menu"),
             Line::from(""),
             Line::from(Span::styled("Advanced Features", Style::default().add_modifier(Modifier::BOLD))),

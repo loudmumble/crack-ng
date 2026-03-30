@@ -297,6 +297,12 @@ pub struct CrackState {
     /// User requested skipping the current cascade stage via 'N' keybind.
     #[serde(skip)]
     pub skip_stage_requested: bool,
+    /// PID of the active child process (hashcat/john). Used to kill on quit.
+    #[serde(skip)]
+    pub active_child_pid: Option<u32>,
+    /// User requested quit -- signals orchestrator to terminate child and stop.
+    #[serde(skip)]
+    pub quit_requested: bool,
     /// Fast O(1) lookup for recovered hash deduplication: (hash, plaintext)
     #[serde(skip)]
     pub recovered_set: HashSet<(String, String)>,

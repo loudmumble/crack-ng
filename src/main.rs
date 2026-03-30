@@ -545,8 +545,20 @@ async fn main() -> Result<()> {
                 }
 
                 match key.code {
-                    KeyCode::Char('q') => break,
-                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
+                    KeyCode::Char('q') | KeyCode::Char('Q') => {
+                        st.quit_requested = true;
+                        if let Some(pid) = st.active_child_pid {
+                            unsafe { libc::kill(pid as i32, libc::SIGTERM); }
+                        }
+                        break;
+                    }
+                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        st.quit_requested = true;
+                        if let Some(pid) = st.active_child_pid {
+                            unsafe { libc::kill(pid as i32, libc::SIGTERM); }
+                        }
+                        break;
+                    }
                     KeyCode::Char('1') => st.active_tab = 0,
                     KeyCode::Char('2') => st.active_tab = 1,
                     KeyCode::Char('3') => st.active_tab = 2,
@@ -586,23 +598,12 @@ async fn main() -> Result<()> {
                             }
                         }
                     }
-                    KeyCode::Char('n') | KeyCode::Char('N') => {
+                    KeyCode::Char('s') | KeyCode::Char('S') => {
                         if st.overall_status != "Finished" && st.cascade_stage.is_some() {
                             st.skip_stage_requested = true;
                             st.push_log("[*] Skip requested -- advancing to next cascade stage...".to_string());
                         } else if st.overall_status != "Finished" {
                             st.push_log("[!] Skip is only available in cascade mode.".to_string());
-                        }
-                    }
-                    KeyCode::Char('s') => {
-                        if let Some(session_name) = &args.session {
-                            if let Err(e) = save_session(session_name, &st) {
-                                st.push_log(format!("[!] Session save failed: {}", e));
-                            } else {
-                                st.push_log(format!("[+] Session '{}' forcefully saved to disk.", session_name));
-                            }
-                        } else {
-                            st.push_log("[!] Cannot save: No --session <name> argument provided at startup.".to_string());
                         }
                     }
                     _ => {}

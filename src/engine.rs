@@ -461,6 +461,12 @@ async fn run_child(
         }
     };
 
+    // Store child PID so TUI can signal termination on quit
+    {
+        let mut s = state.lock().await;
+        s.active_child_pid = child.id();
+    }
+
     let stdout = child.stdout.take().expect("stdout must be piped");
     let stderr = child.stderr.take().expect("stderr must be piped");
 
@@ -482,6 +488,12 @@ async fn run_child(
             return Some(-1);
         }
     };
+
+    // Clear active PID
+    {
+        let mut s = state.lock().await;
+        s.active_child_pid = None;
+    }
 
     // Wait for readers to drain all buffered output before proceeding
     let _ = stdout_handle.await;
@@ -551,6 +563,7 @@ pub async fn run_orchestrator(args: &Args, state: Arc<Mutex<CrackState>>) {
     }
 
     for i in 0..num_jobs {
+        if state.lock().await.quit_requested { break; }
         wait_if_paused(&state).await;
         {
             let mut s = state.lock().await;
@@ -909,10 +922,14 @@ pub async fn run_cascade_orchestrator(
             };
 
             for (mut cmd, is_hashcat, attack_label) in attacks {
-                // Wait if paused, check skip before each attack
+                // Wait if paused, check skip/quit before each attack
                 wait_if_paused(&state).await;
                 {
                     let s = state.lock().await;
+                    if s.quit_requested {
+                        stage_skipped = true;
+                        break;
+                    }
                     if s.skip_stage_requested {
                         stage_skipped = true;
                         break;
