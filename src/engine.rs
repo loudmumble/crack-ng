@@ -205,7 +205,8 @@ fn parse_hashcat_status_json(s: &mut CrackState, line: &str, job_idx: usize) {
                 let sec = remaining % 60;
                 s.jobs[job_idx].eta = format!("{:02}:{:02}:{:02}", h, m, sec);
             } else {
-                s.jobs[job_idx].eta = "00:00:00".to_string();
+                // estimated_stop already passed or is now -- attack finishing imminently
+                s.jobs[job_idx].eta = "<1s".to_string();
             }
         }
     }

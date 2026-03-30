@@ -12,6 +12,8 @@ pub struct CrackReport {
     pub top_masks: Vec<(String, usize)>,
     pub policy_compliance: PolicyStats,
     pub duration: std::time::Duration,
+    /// Active job ETA (None when finished or no active job)
+    pub eta: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -101,6 +103,16 @@ pub fn generate_report(state: &CrackState) -> CrackReport {
     // Policy compliance
     let policy_compliance = compute_policy_stats(&plaintexts);
 
+    // ETA from active job (only meaningful while cracking is in progress)
+    let eta = if state.overall_status != "Finished" {
+        state.active_job_idx
+            .and_then(|idx| state.jobs.get(idx))
+            .map(|j| j.eta.clone())
+            .filter(|e| e != "-")
+    } else {
+        None
+    };
+
     CrackReport {
         total_hashes,
         total_cracked,
@@ -111,6 +123,7 @@ pub fn generate_report(state: &CrackState) -> CrackReport {
         top_masks,
         policy_compliance,
         duration,
+        eta,
     }
 }
 
@@ -246,10 +259,12 @@ pub fn render_html(report: &CrackReport) -> String {
     // Header
     html.push_str("<div class=\"container\">\n");
     html.push_str("<h1>crack-ng Password Audit Report</h1>\n");
+    let eta_str = report.eta.as_ref().map(|e| format!(" | ETA: {}", e)).unwrap_or_default();
     html.push_str(&format!(
-        "<p class=\"meta\">Generated: {} | Duration: {}s</p>\n",
+        "<p class=\"meta\">Generated: {} | Duration: {}s{}</p>\n",
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
-        report.duration.as_secs()
+        report.duration.as_secs(),
+        eta_str
     ));
 
     // Summary box
@@ -356,6 +371,9 @@ pub fn render_text(report: &CrackReport) -> String {
         "=".repeat(40)
     ));
     out.push_str(&format!("Duration:      {}s\n", report.duration.as_secs()));
+    if let Some(eta) = &report.eta {
+        out.push_str(&format!("ETA:           {}\n", eta));
+    }
     out.push_str(&format!("Total Hashes:  {}\n", report.total_hashes));
     out.push_str(&format!("Cracked:       {}\n", report.total_cracked));
     out.push_str(&format!("Crack Rate:    {:.1}%\n\n", report.crack_rate));
