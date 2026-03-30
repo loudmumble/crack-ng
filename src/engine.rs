@@ -689,6 +689,28 @@ pub async fn run_cascade_orchestrator(
         ));
     }
     while stage_idx < config.stages.len() {
+        // Early exit: check if all non-skipped jobs are done before entering next stage
+        let (all_done, any_cracked) = {
+            let s = state.lock().await;
+            let non_skipped: Vec<&crate::state::Job> = s.jobs.iter().filter(|j| !j.status.contains("Skipped")).collect();
+            if non_skipped.is_empty() {
+                (true, false)
+            } else {
+                let done = non_skipped.iter().all(|j| j.cracked >= j.total_hashes);
+                let cracked = non_skipped.iter().any(|j| j.cracked > 0);
+                (done, cracked)
+            }
+        };
+        if all_done {
+            let mut s = state.lock().await;
+            if any_cracked {
+                s.push_log("[+] All hashes cracked! Skipping remaining cascade stages.".to_string());
+            } else {
+                s.push_log("[*] No actionable jobs remaining. Ending cascade.".to_string());
+            }
+            break;
+        }
+
         let stage = config.stages[stage_idx].clone();
 
         {
@@ -949,29 +971,6 @@ pub async fn run_cascade_orchestrator(
         {
             let mut s = state.lock().await;
             s.cascade_completed_idx = stage_idx + 1;
-        }
-
-        // Check if all non-skipped jobs are fully cracked
-        let (all_done, any_cracked) = {
-            let s = state.lock().await;
-            let non_skipped: Vec<&crate::state::Job> = s.jobs.iter().filter(|j| !j.status.contains("Skipped")).collect();
-            if non_skipped.is_empty() {
-                // All jobs were skipped (unidentified hashes, no -m flag) -- nothing to crack
-                (true, false)
-            } else {
-                let done = non_skipped.iter().all(|j| j.cracked >= j.total_hashes);
-                let cracked = non_skipped.iter().any(|j| j.cracked > 0);
-                (done, cracked)
-            }
-        };
-        if all_done {
-            let mut s = state.lock().await;
-            if any_cracked {
-                s.push_log("[+] All hashes cracked! Skipping remaining cascade stages.".to_string());
-            } else {
-                s.push_log("[*] No actionable jobs remaining. Ending cascade.".to_string());
-            }
-            break;
         }
 
         stage_idx += 1;
