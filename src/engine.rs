@@ -198,14 +198,14 @@ fn parse_hashcat_status_json(s: &mut CrackState, line: &str, job_idx: usize) {
     // Extract progress for ETA
     if let Some(est_stop) = extract_json_field(line, "\"estimated_stop\"") {
         if let Ok(ts) = est_stop.parse::<i64>() {
-            let remaining = ts - Local::now().timestamp();
+            let remaining = (ts - Local::now().timestamp()).max(0);
+            s.jobs[job_idx].eta_seconds = remaining;
             if remaining > 0 {
                 let h = remaining / 3600;
                 let m = (remaining % 3600) / 60;
                 let sec = remaining % 60;
                 s.jobs[job_idx].eta = format!("{:02}:{:02}:{:02}", h, m, sec);
             } else {
-                // estimated_stop already passed or is now -- attack finishing imminently
                 s.jobs[job_idx].eta = "<1s".to_string();
             }
         }

@@ -348,6 +348,7 @@ async fn main() -> Result<()> {
                 status: "Pending".to_string(),
                 speed: "-".to_string(),
                 eta: "-".to_string(),
+                eta_seconds: 0,
                 cracked: 0,
                 engine_used: "Pending".to_string(),
             });
@@ -390,6 +391,7 @@ async fn main() -> Result<()> {
                 status: if args.mode.is_some() { "Pending".to_string() } else { "Skipped".to_string() },
                 speed: "-".to_string(),
                 eta: "-".to_string(),
+                eta_seconds: 0,
                 cracked: 0,
                 engine_used: "None".to_string(),
             });

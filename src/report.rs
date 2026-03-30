@@ -103,18 +103,40 @@ pub fn generate_report(state: &CrackState) -> CrackReport {
     // Policy compliance
     let policy_compliance = compute_policy_stats(&plaintexts);
 
-    // ETA: use hashcat/john's own real-time ETA + attack progress counter
+    // Stage-level ETA: current attack remaining + avg * future attacks
     let eta = if state.overall_status != "Finished" {
-        let (done, total, _) = state.stage_attack_progress;
-        let job_eta = state.active_job_idx
+        let (done, total, last_ts) = state.stage_attack_progress;
+        let current_eta = state.active_job_idx
             .and_then(|idx| state.jobs.get(idx))
-            .map(|j| j.eta.clone())
-            .filter(|e| e != "-");
-        match (job_eta, total > 0) {
-            (Some(e), true) => Some(format!("{} (attack {}/{})", e, done + 1, total)),
-            (Some(e), false) => Some(e),
-            (None, true) if done < total => Some(format!("attack {}/{}", done + 1, total)),
-            _ => None,
+            .map(|j| j.eta_seconds)
+            .unwrap_or(0);
+        let stage_start = state.stage_times.iter()
+            .rposition(|t| t.0 > 0 && t.1.is_none())
+            .and_then(|idx| state.stage_times.get(idx))
+            .map(|t| t.0);
+
+        if let Some(start) = stage_start {
+            let remaining = if done > 0 && total > 0 && last_ts > start {
+                let avg = (last_ts - start) as f64 / done as f64;
+                let future = total.saturating_sub(done + 1) as f64;
+                (current_eta as f64 + avg * future) as i64
+            } else {
+                current_eta
+            };
+            if remaining > 0 || total > 0 {
+                let h = remaining / 3600;
+                let m = (remaining % 3600) / 60;
+                let s = remaining % 60;
+                if total > 0 {
+                    Some(format!("{:02}:{:02}:{:02} (attack {}/{})", h, m, s, done + 1, total))
+                } else {
+                    Some(format!("{:02}:{:02}:{:02}", h, m, s))
+                }
+            } else {
+                None
+            }
+        } else {
+            None
         }
     } else {
         None

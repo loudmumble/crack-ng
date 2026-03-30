@@ -261,6 +261,9 @@ pub struct Job {
     pub status: String,
     pub speed: String,
     pub eta: String,
+    /// Raw ETA in seconds for the current attack (for stage-level calculations)
+    #[serde(default)]
+    pub eta_seconds: i64,
     pub cracked: usize,
     pub engine_used: String,
 }
