@@ -225,11 +225,6 @@ fn parse_hashcat_status_json(s: &mut CrackState, line: &str, job_idx: usize) {
             }
         }
     }
-    // Debug: always log ETA result (remove once confirmed working)
-    s.push_log(format!(
-        "[dbg] eta_seconds={}, eta={}, speed={}",
-        s.jobs[job_idx].eta_seconds, s.jobs[job_idx].eta, total_speed
-    ));
 
     // Extract max GPU temp across all devices
     let max_temp: Option<u64> = extract_all_json_fields(line, "\"temp\"")
@@ -628,7 +623,7 @@ pub async fn run_orchestrator(args: &Args, state: Arc<Mutex<CrackState>>) {
             if let Some(w) = &args.wordlist {
                 c.arg(w);
             }
-            c.arg("--status-json").arg("--status-timer=5").arg("--quiet");
+            c.arg("--status").arg("--status-json").arg("--status-timer=5").arg("--quiet");
             c.arg("--separator").arg(format!("{}", HASHCAT_SEPARATOR));
             apply_hashcat_optimizations(&mut c, &hw);
             for a in &args.passthrough {
@@ -1204,7 +1199,7 @@ fn build_stage_attacks(
                         c.arg("-r").arg(r);
                     }
                 }
-                c.arg("--status-json").arg("--status-timer=5").arg("--quiet");
+                c.arg("--status").arg("--status-json").arg("--status-timer=5").arg("--quiet");
                 c.arg("--separator").arg(format!("{}", HASHCAT_SEPARATOR));
                 apply_hashcat_optimizations(&mut c, hw);
                 let label = if skip_rules {
@@ -1243,7 +1238,7 @@ fn build_stage_attacks(
                     c.arg("-a").arg("3");
                     c.arg(&job.hash_file_path);
                     c.arg(mask);
-                    c.arg("--status-json").arg("--status-timer=5").arg("--quiet");
+                    c.arg("--status").arg("--status-json").arg("--status-timer=5").arg("--quiet");
                     c.arg("--separator").arg(format!("{}", HASHCAT_SEPARATOR));
                     apply_hashcat_optimizations(&mut c, hw);
                     attacks.push((c, true, format!("Mask: {}", mask)));
@@ -1268,7 +1263,7 @@ fn build_stage_attacks(
                 c.arg("--increment");
                 c.arg(format!("--increment-min={}", min_len));
                 c.arg(format!("--increment-max={}", effective_max));
-                c.arg("--status-json").arg("--status-timer=5").arg("--quiet");
+                c.arg("--status").arg("--status-json").arg("--status-timer=5").arg("--quiet");
                 c.arg("--separator").arg(format!("{}", HASHCAT_SEPARATOR));
                 apply_hashcat_optimizations(&mut c, hw);
                 attacks.push((c, true, format!("Brute {}-{}", min_len, effective_max)));
