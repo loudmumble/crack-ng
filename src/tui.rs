@@ -216,7 +216,7 @@ pub fn draw_main_ui(f: &mut Frame, s: &CrackState, session_name: &Option<String>
                     .and_then(|s| s.trim_start_matches("Stage ").parse::<usize>().ok());
 
                 // Compute stage-level ETA from attack progress
-                let (attacks_done, attacks_total) = s.stage_attack_progress;
+                let (attacks_done, attacks_total, last_completion_ts) = s.stage_attack_progress;
 
                 let rows: Vec<Row> = s.cascade_plan.iter().enumerate().map(|(i, entry)| {
                     let is_current = current_stage_num.is_some_and(|n| n == i + 1);
@@ -243,9 +243,10 @@ pub fn draw_main_ui(f: &mut Frame, s: &CrackState, session_name: &Option<String>
                                 } else {
                                     String::new()
                                 };
-                                let eta_str = if attacks_done > 0 && attacks_total > attacks_done && elapsed > 0 {
-                                    // Extrapolate: remaining = elapsed / done * remaining_attacks
-                                    let per_attack = elapsed as f64 / attacks_done as f64;
+                                let eta_str = if attacks_done > 0 && attacks_total > attacks_done && last_completion_ts > *start {
+                                    // Use time of completed attacks only (not inflated by in-progress attack)
+                                    let completed_elapsed = last_completion_ts - start;
+                                    let per_attack = completed_elapsed as f64 / attacks_done as f64;
                                     let remaining = (per_attack * (attacks_total - attacks_done) as f64) as i64;
                                     format!(", ~{}remaining", format_duration_short(remaining))
                                 } else {

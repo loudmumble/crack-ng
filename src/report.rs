@@ -105,7 +105,7 @@ pub fn generate_report(state: &CrackState) -> CrackReport {
 
     // Stage-level ETA from attack progress (more accurate than per-attack ETA)
     let eta = if state.overall_status != "Finished" {
-        let (done, total) = state.stage_attack_progress;
+        let (done, total, _last_ts) = state.stage_attack_progress;
         // Find current stage start time
         let stage_start = state.cascade_completed_idx
             .checked_sub(0) // current stage index

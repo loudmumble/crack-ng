@@ -762,7 +762,7 @@ pub async fn run_cascade_orchestrator(
             }
             s.stage_times[stage_idx] = (Local::now().timestamp(), None);
             s.skip_stage_requested = false;
-            s.stage_attack_progress = (0, 0);
+            s.stage_attack_progress = (0, 0, 0);
         }
 
         if matches!(stage, CascadeStage::PotfileCheck) {
@@ -984,6 +984,7 @@ pub async fn run_cascade_orchestrator(
                         }
                     }
                     s.stage_attack_progress.0 += 1;
+                    s.stage_attack_progress.2 = Local::now().timestamp();
                     s.jobs[i].cracked >= s.jobs[i].total_hashes || s.skip_stage_requested
                 };
                 if should_break {
