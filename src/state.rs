@@ -286,6 +286,13 @@ pub struct CrackState {
     /// Last completed cascade stage index (for resume). 0 = none completed.
     #[serde(default)]
     pub cascade_completed_idx: usize,
+    /// Per-stage timing: (start_epoch, Option<end_epoch>) for each cascade stage.
+    /// Index corresponds to stage index in cascade_plan.
+    #[serde(default)]
+    pub stage_times: Vec<(i64, Option<i64>)>,
+    /// User requested skipping the current cascade stage via 'N' keybind.
+    #[serde(skip)]
+    pub skip_stage_requested: bool,
     /// Fast O(1) lookup for recovered hash deduplication: (hash, plaintext)
     #[serde(skip)]
     pub recovered_set: HashSet<(String, String)>,

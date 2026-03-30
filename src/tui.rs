@@ -17,6 +17,16 @@ use anyhow::Result;
 use std::{fs, path::PathBuf};
 use chrono::Local;
 
+fn format_duration_short(secs: i64) -> String {
+    if secs < 60 {
+        format!("{}s ", secs)
+    } else if secs < 3600 {
+        format!("{}m{}s ", secs / 60, secs % 60)
+    } else {
+        format!("{}h{}m ", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
 pub fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
     let popup_layout = Layout::default()
         .direction(Direction::Vertical)
@@ -56,7 +66,8 @@ pub fn draw_main_ui(f: &mut Frame, s: &CrackState, session_name: &Option<String>
             let log_list = List::new(log_lines).block(Block::default().title(" Event Stream ").borders(Borders::ALL).border_type(BorderType::Rounded));
             f.render_widget(log_list, dash_chunks[0]);
 
-            let mut active_job_txt = vec![Line::from(vec![Span::styled("Overall Status: ", Style::default().fg(Color::DarkGray)), Span::styled(&s.overall_status, Style::default().fg(if s.overall_status == "Finished" {Color::Green} else {Color::Cyan}))])];
+            let status_color = if s.overall_status == "Finished" { Color::Green } else if s.is_paused { Color::Yellow } else { Color::Cyan };
+            let mut active_job_txt = vec![Line::from(vec![Span::styled("Overall Status: ", Style::default().fg(Color::DarkGray)), Span::styled(&s.overall_status, Style::default().fg(status_color))])];
 
             let uptime = if let Some(start) = s.start_time {
                 let end = s.end_time.unwrap_or_else(|| Local::now().timestamp());
@@ -204,14 +215,47 @@ pub fn draw_main_ui(f: &mut Frame, s: &CrackState, session_name: &Option<String>
                     .and_then(|cs| cs.split('/').next())
                     .and_then(|s| s.trim_start_matches("Stage ").parse::<usize>().ok());
 
+                // Get active job ETA for the current stage
+                let active_eta = s.active_job_idx
+                    .and_then(|idx| s.jobs.get(idx))
+                    .map(|j| j.eta.clone())
+                    .filter(|e| e != "-");
+
                 let rows: Vec<Row> = s.cascade_plan.iter().enumerate().map(|(i, entry)| {
                     let is_current = current_stage_num.is_some_and(|n| n == i + 1);
-                    let is_done = current_stage_num.is_some_and(|n| i + 1 < n);
-                    let indicator = if !is_current || s.overall_status == "Finished" {
-                        "  "
-                    } else {
+                    let is_done = current_stage_num.is_some_and(|n| i + 1 < n)
+                        || (s.overall_status == "Finished" && i < s.cascade_plan.len());
+                    let indicator = if is_current && s.overall_status != "Finished" {
                         "> "
+                    } else {
+                        "  "
                     };
+
+                    // Build timing suffix
+                    let timing = if let Some((start, end)) = s.stage_times.get(i) {
+                        if *start > 0 {
+                            if let Some(end_ts) = end {
+                                // Completed stage: show elapsed
+                                let elapsed = end_ts - start;
+                                format!("  ({})", format_duration_short(elapsed))
+                            } else if is_current && s.overall_status != "Finished" {
+                                // Active stage: show elapsed + ETA
+                                let elapsed = Local::now().timestamp() - start;
+                                if let Some(eta) = &active_eta {
+                                    format!("  ({}elapsed, ETA: {})", format_duration_short(elapsed), eta)
+                                } else {
+                                    format!("  ({}elapsed)", format_duration_short(elapsed))
+                                }
+                            } else {
+                                String::new()
+                            }
+                        } else {
+                            String::new()
+                        }
+                    } else {
+                        String::new()
+                    };
+
                     let style = if s.overall_status == "Finished" {
                         Style::default().fg(Color::Green)
                     } else if is_current {
@@ -221,7 +265,7 @@ pub fn draw_main_ui(f: &mut Frame, s: &CrackState, session_name: &Option<String>
                     } else {
                         Style::default().fg(Color::White)
                     };
-                    Row::new(vec![format!("{}{}", indicator, entry)]).style(style)
+                    Row::new(vec![format!("{}{}{}", indicator, entry, timing)]).style(style)
                 }).collect();
                 let widths = [Constraint::Percentage(100)];
                 let title = format!(" Cascade Strategy ({} stages) ", s.cascade_plan.len());
@@ -234,7 +278,7 @@ pub fn draw_main_ui(f: &mut Frame, s: &CrackState, session_name: &Option<String>
         _ => {}
     }
 
-    let footer = Paragraph::new(" [1-5/Tab/Shift-Tab] Tabs | [/] Search | [E] Export | [Q/Ctrl+C] Quit | [?] Help | [S] Save ")
+    let footer = Paragraph::new(" [1-5/Tab] Tabs | [P] Pause | [N] Skip | [/] Search | [E] Export | [S] Save | [?] Help | [Q] Quit ")
         .style(Style::default().fg(Color::DarkGray)).alignment(Alignment::Center);
     f.render_widget(footer, chunks[2]);
 
@@ -248,6 +292,8 @@ pub fn draw_main_ui(f: &mut Frame, s: &CrackState, session_name: &Option<String>
             Line::from("1-5        : Navigate interface tabs"),
             Line::from("Tab/S-Tab  : Cycle tabs forward/backward"),
             Line::from("/          : Search recovered hashes (on Recovered tab)"),
+            Line::from("P          : Pause / Resume cracking (between attacks)"),
+            Line::from("N          : Skip current cascade stage (advance to next)"),
             Line::from("E          : Export recovered hashes to crack-ng-export.csv"),
             Line::from("S          : Force save current session to ~/.crack-ng/sessions/"),
             Line::from("?          : Toggle this help menu"),

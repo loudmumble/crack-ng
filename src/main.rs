@@ -576,6 +576,24 @@ async fn main() -> Result<()> {
                         }
                     }
                     KeyCode::Char('?') => st.show_help = !st.show_help,
+                    KeyCode::Char('p') | KeyCode::Char('P') => {
+                        if st.overall_status != "Finished" {
+                            st.is_paused = !st.is_paused;
+                            if st.is_paused {
+                                st.push_log("[*] Paused -- press P to resume.".to_string());
+                            } else {
+                                st.push_log("[*] Resumed.".to_string());
+                            }
+                        }
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('N') => {
+                        if st.overall_status != "Finished" && st.cascade_stage.is_some() {
+                            st.skip_stage_requested = true;
+                            st.push_log("[*] Skip requested -- advancing to next cascade stage...".to_string());
+                        } else if st.overall_status != "Finished" {
+                            st.push_log("[!] Skip is only available in cascade mode.".to_string());
+                        }
+                    }
                     KeyCode::Char('s') => {
                         if let Some(session_name) = &args.session {
                             if let Err(e) = save_session(session_name, &st) {

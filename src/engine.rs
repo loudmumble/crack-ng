@@ -496,6 +496,32 @@ async fn run_child(
     Some(status.code().unwrap_or(-1))
 }
 
+/// Spin-wait while `is_paused` is true. Checks every 250ms.
+/// Updates overall_status to "Paused" while waiting, restores `prev_status` on resume.
+async fn wait_if_paused(state: &Arc<Mutex<CrackState>>) {
+    let is_paused = { state.lock().await.is_paused };
+    if !is_paused {
+        return;
+    }
+    let prev_status = {
+        let mut s = state.lock().await;
+        let prev = s.overall_status.clone();
+        s.overall_status = "Paused".to_string();
+        prev
+    };
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let s = state.lock().await;
+        if !s.is_paused {
+            break;
+        }
+    }
+    {
+        let mut s = state.lock().await;
+        s.overall_status = prev_status;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Standard orchestrator
 // ---------------------------------------------------------------------------
@@ -525,6 +551,7 @@ pub async fn run_orchestrator(args: &Args, state: Arc<Mutex<CrackState>>) {
     }
 
     for i in 0..num_jobs {
+        wait_if_paused(&state).await;
         {
             let mut s = state.lock().await;
             if s.jobs[i].status == "Complete"
@@ -729,6 +756,12 @@ pub async fn run_cascade_orchestrator(
                 config.stages.len(),
                 label
             ));
+            // Record stage start time
+            while s.stage_times.len() <= stage_idx {
+                s.stage_times.push((0, None));
+            }
+            s.stage_times[stage_idx] = (Local::now().timestamp(), None);
+            s.skip_stage_requested = false;
         }
 
         if matches!(stage, CascadeStage::PotfileCheck) {
@@ -839,12 +872,25 @@ pub async fn run_cascade_orchestrator(
             {
                 let mut s = state.lock().await;
                 s.cascade_completed_idx = stage_idx + 1;
+                if let Some(t) = s.stage_times.get_mut(stage_idx) {
+                    t.1 = Some(Local::now().timestamp());
+                }
             }
             stage_idx += 1;
             continue;
         }
 
+        let mut stage_skipped = false;
         for i in 0..num_jobs {
+            // Check if user requested stage skip
+            {
+                let s = state.lock().await;
+                if s.skip_stage_requested {
+                    stage_skipped = true;
+                    break;
+                }
+            }
+
             // Single lock: check skip conditions + build attacks + get algo_name
             let (attacks, algo_name) = {
                 let s = state.lock().await;
@@ -860,6 +906,16 @@ pub async fn run_cascade_orchestrator(
             };
 
             for (mut cmd, is_hashcat, attack_label) in attacks {
+                // Wait if paused, check skip before each attack
+                wait_if_paused(&state).await;
+                {
+                    let s = state.lock().await;
+                    if s.skip_stage_requested {
+                        stage_skipped = true;
+                        break;
+                    }
+                }
+
                 // Single lock: set active job + status + engine
                 {
                     let mut s = state.lock().await;
@@ -886,8 +942,8 @@ pub async fn run_cascade_orchestrator(
                 )
                 .await;
 
-                // Single lock: harvest JtR results + log + check if fully cracked
-                let all_cracked = {
+                // Single lock: harvest JtR results + log + check if fully cracked or skipped
+                let should_break = {
                     let mut s = state.lock().await;
                     // Harvest JtR results via --show (JtR doesn't emit hash:password in real-time)
                     if !is_hashcat {
@@ -924,12 +980,27 @@ pub async fn run_cascade_orchestrator(
                             }
                         }
                     }
-                    s.jobs[i].cracked >= s.jobs[i].total_hashes
+                    s.jobs[i].cracked >= s.jobs[i].total_hashes || s.skip_stage_requested
                 };
-                if all_cracked {
+                if should_break {
+                    if state.lock().await.skip_stage_requested {
+                        stage_skipped = true;
+                    }
                     break;
                 }
             }
+            if stage_skipped {
+                break;
+            }
+        }
+
+        if stage_skipped {
+            let mut s = state.lock().await;
+            s.push_log(format!(
+                "[*] Stage {} skipped by user.",
+                stage_idx + 1
+            ));
+            s.skip_stage_requested = false;
         }
 
         // --- Live Adaptive Cascade: inject dynamic masks between stages ---
@@ -968,10 +1039,13 @@ pub async fn run_cascade_orchestrator(
             }
         }
 
-        // Record completed stage for session resume
+        // Record completed stage for session resume and stage end time
         {
             let mut s = state.lock().await;
             s.cascade_completed_idx = stage_idx + 1;
+            if let Some(t) = s.stage_times.get_mut(stage_idx) {
+                t.1 = Some(Local::now().timestamp());
+            }
         }
 
         stage_idx += 1;
