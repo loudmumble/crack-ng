@@ -213,34 +213,30 @@ fn parse_hashcat_status_json(s: &mut CrackState, line: &str, job_idx: usize) {
         }
     }
 
-    // Fallback: compute ETA from progress[current,total] and speed
+    // Fallback: compute ETA from progress[current,total] array and speed
     if !got_eta && total_speed > 0 {
-        if let Some(_progress_cur) = extract_json_field(line, "\"progress\"") {
-            // progress is an array [current, total] -- extract_json_field gets the first number
-            // We need both values. The JSON looks like: "progress":[12345,67890]
-            if let Some(prog_start) = line.find("\"progress\"") {
-                let after = &line[prog_start..];
-                if let Some(bracket) = after.find('[') {
-                    let inner = &after[bracket + 1..];
-                    if let Some(bracket_end) = inner.find(']') {
-                        let nums: Vec<&str> = inner[..bracket_end].split(',').collect();
-                        if nums.len() == 2 {
-                            if let (Ok(cur), Ok(tot)) = (
-                                nums[0].trim().parse::<u64>(),
-                                nums[1].trim().parse::<u64>(),
-                            ) {
-                                if tot > 0 && cur < tot {
-                                    let remaining_keys = tot - cur;
-                                    let remaining_secs = remaining_keys / total_speed;
-                                    s.jobs[job_idx].eta_seconds = remaining_secs as i64;
-                                    let h = remaining_secs / 3600;
-                                    let m = (remaining_secs % 3600) / 60;
-                                    let sec = remaining_secs % 60;
-                                    s.jobs[job_idx].eta = format!("{:02}:{:02}:{:02}", h, m, sec);
-                                } else if cur >= tot {
-                                    s.jobs[job_idx].eta_seconds = 0;
-                                    s.jobs[job_idx].eta = "<1s".to_string();
-                                }
+        if let Some(prog_start) = line.find("\"progress\"") {
+            let after = &line[prog_start..];
+            if let Some(bracket) = after.find('[') {
+                let inner = &after[bracket + 1..];
+                if let Some(bracket_end) = inner.find(']') {
+                    let nums: Vec<&str> = inner[..bracket_end].split(',').collect();
+                    if nums.len() == 2 {
+                        if let (Ok(cur), Ok(tot)) = (
+                            nums[0].trim().parse::<u64>(),
+                            nums[1].trim().parse::<u64>(),
+                        ) {
+                            if tot > 0 && cur < tot {
+                                let remaining_keys = tot - cur;
+                                let remaining_secs = remaining_keys / total_speed;
+                                s.jobs[job_idx].eta_seconds = remaining_secs as i64;
+                                let h = remaining_secs / 3600;
+                                let m = (remaining_secs % 3600) / 60;
+                                let sec = remaining_secs % 60;
+                                s.jobs[job_idx].eta = format!("{:02}:{:02}:{:02}", h, m, sec);
+                            } else if cur >= tot {
+                                s.jobs[job_idx].eta_seconds = 0;
+                                s.jobs[job_idx].eta = "<1s".to_string();
                             }
                         }
                     }

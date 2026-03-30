@@ -256,14 +256,8 @@ pub fn draw_main_ui(f: &mut Frame, s: &CrackState, session_name: &Option<String>
                                     } else { 0 };
                                     let total_remaining = current_attack_eta + future_eta;
                                     format!(", ~{}left", format_duration_short(total_remaining))
-                                } else if attacks_done > 0 && attacks_total > attacks_done && last_completion_ts > *start {
-                                    // No hashcat ETA yet -- use avg-based estimate with real-time countdown
-                                    let now = Local::now().timestamp();
-                                    let avg = (last_completion_ts - start) as f64 / attacks_done as f64;
-                                    let remaining_attacks = attacks_total - attacks_done;
-                                    let time_into_current = (now - last_completion_ts) as f64;
-                                    let remaining = (avg * remaining_attacks as f64 - time_into_current).max(1.0);
-                                    format!(", ~{}left", format_duration_short(remaining as i64))
+                                } else if attacks_total > 0 {
+                                    ", calculating...".to_string()
                                 } else {
                                     String::new()
                                 };
