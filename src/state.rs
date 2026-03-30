@@ -290,6 +290,9 @@ pub struct CrackState {
     /// Index corresponds to stage index in cascade_plan.
     #[serde(default)]
     pub stage_times: Vec<(i64, Option<i64>)>,
+    /// Current stage attack progress: (completed, total). Used for stage-level ETA.
+    #[serde(skip)]
+    pub stage_attack_progress: (usize, usize),
     /// User requested skipping the current cascade stage via 'N' keybind.
     #[serde(skip)]
     pub skip_stage_requested: bool,

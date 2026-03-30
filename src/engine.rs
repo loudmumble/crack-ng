@@ -762,6 +762,7 @@ pub async fn run_cascade_orchestrator(
             }
             s.stage_times[stage_idx] = (Local::now().timestamp(), None);
             s.skip_stage_requested = false;
+            s.stage_attack_progress = (0, 0);
         }
 
         if matches!(stage, CascadeStage::PotfileCheck) {
@@ -893,7 +894,7 @@ pub async fn run_cascade_orchestrator(
 
             // Single lock: check skip conditions + build attacks + get algo_name
             let (attacks, algo_name) = {
-                let s = state.lock().await;
+                let mut s = state.lock().await;
                 if s.jobs[i].cracked >= s.jobs[i].total_hashes
                     || s.jobs[i].status.contains("Skipped")
                 {
@@ -902,6 +903,8 @@ pub async fn run_cascade_orchestrator(
                 let job = &s.jobs[i];
                 let a = build_stage_attacks(job, &stage, use_gpu, &hw);
                 let name = job.algo_name.clone();
+                // Accumulate total attack count for this stage across all jobs
+                s.stage_attack_progress.1 += a.len();
                 (a, name)
             };
 
@@ -980,6 +983,7 @@ pub async fn run_cascade_orchestrator(
                             }
                         }
                     }
+                    s.stage_attack_progress.0 += 1;
                     s.jobs[i].cracked >= s.jobs[i].total_hashes || s.skip_stage_requested
                 };
                 if should_break {
