@@ -246,17 +246,24 @@ pub fn draw_main_ui(f: &mut Frame, s: &CrackState, session_name: &Option<String>
                                 } else {
                                     String::new()
                                 };
-                                // Stage ETA = avg * remaining_attacks - time_into_current_attack
-                                // This decreases in real-time because time_into_current grows every frame
-                                let now = Local::now().timestamp();
-                                let stage_eta = if attacks_done > 0 && attacks_total > 0 && last_completion_ts > *start {
+                                // Stage ETA: current attack ETA (from hashcat) + avg * future attacks
+                                let stage_eta = if current_attack_eta > 0 {
+                                    // Have real ETA from hashcat for current attack
+                                    let future_eta = if attacks_done > 0 && last_completion_ts > *start {
+                                        let avg = (last_completion_ts - start) as f64 / attacks_done as f64;
+                                        let future = attacks_total.saturating_sub(attacks_done + 1);
+                                        (avg * future as f64) as i64
+                                    } else { 0 };
+                                    let total_remaining = current_attack_eta + future_eta;
+                                    format!(", ~{}left", format_duration_short(total_remaining))
+                                } else if attacks_done > 0 && attacks_total > attacks_done && last_completion_ts > *start {
+                                    // No hashcat ETA yet -- use avg-based estimate with real-time countdown
+                                    let now = Local::now().timestamp();
                                     let avg = (last_completion_ts - start) as f64 / attacks_done as f64;
                                     let remaining_attacks = attacks_total - attacks_done;
                                     let time_into_current = (now - last_completion_ts) as f64;
-                                    let remaining = (avg * remaining_attacks as f64 - time_into_current).max(0.0);
+                                    let remaining = (avg * remaining_attacks as f64 - time_into_current).max(1.0);
                                     format!(", ~{}left", format_duration_short(remaining as i64))
-                                } else if current_attack_eta > 0 {
-                                    format!(", ~{}left", format_duration_short(current_attack_eta))
                                 } else {
                                     String::new()
                                 };

@@ -195,18 +195,56 @@ fn parse_hashcat_status_json(s: &mut CrackState, line: &str, job_idx: usize) {
         s.jobs[job_idx].speed = format_speed(total_speed);
     }
 
-    // Extract progress for ETA
+    // Extract progress for ETA -- try estimated_stop first, then compute from progress/speed
+    let mut got_eta = false;
     if let Some(est_stop) = extract_json_field(line, "\"estimated_stop\"") {
         if let Ok(ts) = est_stop.parse::<i64>() {
-            let remaining = (ts - Local::now().timestamp()).max(0);
-            s.jobs[job_idx].eta_seconds = remaining;
-            if remaining > 0 {
-                let h = remaining / 3600;
-                let m = (remaining % 3600) / 60;
-                let sec = remaining % 60;
-                s.jobs[job_idx].eta = format!("{:02}:{:02}:{:02}", h, m, sec);
-            } else {
-                s.jobs[job_idx].eta = "<1s".to_string();
+            if ts > 0 {
+                let remaining = (ts - Local::now().timestamp()).max(0);
+                if remaining > 0 {
+                    s.jobs[job_idx].eta_seconds = remaining;
+                    let h = remaining / 3600;
+                    let m = (remaining % 3600) / 60;
+                    let sec = remaining % 60;
+                    s.jobs[job_idx].eta = format!("{:02}:{:02}:{:02}", h, m, sec);
+                    got_eta = true;
+                }
+            }
+        }
+    }
+
+    // Fallback: compute ETA from progress[current,total] and speed
+    if !got_eta && total_speed > 0 {
+        if let Some(_progress_cur) = extract_json_field(line, "\"progress\"") {
+            // progress is an array [current, total] -- extract_json_field gets the first number
+            // We need both values. The JSON looks like: "progress":[12345,67890]
+            if let Some(prog_start) = line.find("\"progress\"") {
+                let after = &line[prog_start..];
+                if let Some(bracket) = after.find('[') {
+                    let inner = &after[bracket + 1..];
+                    if let Some(bracket_end) = inner.find(']') {
+                        let nums: Vec<&str> = inner[..bracket_end].split(',').collect();
+                        if nums.len() == 2 {
+                            if let (Ok(cur), Ok(tot)) = (
+                                nums[0].trim().parse::<u64>(),
+                                nums[1].trim().parse::<u64>(),
+                            ) {
+                                if tot > 0 && cur < tot {
+                                    let remaining_keys = tot - cur;
+                                    let remaining_secs = remaining_keys / total_speed;
+                                    s.jobs[job_idx].eta_seconds = remaining_secs as i64;
+                                    let h = remaining_secs / 3600;
+                                    let m = (remaining_secs % 3600) / 60;
+                                    let sec = remaining_secs % 60;
+                                    s.jobs[job_idx].eta = format!("{:02}:{:02}:{:02}", h, m, sec);
+                                } else if cur >= tot {
+                                    s.jobs[job_idx].eta_seconds = 0;
+                                    s.jobs[job_idx].eta = "<1s".to_string();
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
