@@ -276,6 +276,9 @@ pub struct CrackState {
     pub active_tab: usize,
     pub overall_status: String,
     pub start_time: Option<i64>,
+    /// Epoch seconds when overall_status became "Finished". Freezes uptime/duration.
+    #[serde(default)]
+    pub end_time: Option<i64>,
     #[serde(default)]
     pub cascade_stage: Option<String>,
     #[serde(default)]

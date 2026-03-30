@@ -47,7 +47,8 @@ pub fn generate_report(state: &CrackState) -> CrackReport {
     };
 
     let duration = if let Some(start) = state.start_time {
-        let elapsed = chrono::Local::now().timestamp() - start;
+        let end = state.end_time.unwrap_or_else(|| chrono::Local::now().timestamp());
+        let elapsed = end - start;
         std::time::Duration::from_secs(elapsed.max(0) as u64)
     } else {
         std::time::Duration::from_secs(0)

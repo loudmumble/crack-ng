@@ -59,7 +59,8 @@ pub fn draw_main_ui(f: &mut Frame, s: &CrackState, session_name: &Option<String>
             let mut active_job_txt = vec![Line::from(vec![Span::styled("Overall Status: ", Style::default().fg(Color::DarkGray)), Span::styled(&s.overall_status, Style::default().fg(if s.overall_status == "Finished" {Color::Green} else {Color::Cyan}))])];
 
             let uptime = if let Some(start) = s.start_time {
-                let diff = Local::now().timestamp() - start;
+                let end = s.end_time.unwrap_or_else(|| Local::now().timestamp());
+                let diff = end - start;
                 format!("{:02}:{:02}:{:02}", diff / 3600, (diff % 3600) / 60, diff % 60)
             } else { "00:00:00".to_string() };
             active_job_txt.push(Line::from(vec![Span::styled("Uptime:         ", Style::default().fg(Color::DarkGray)), Span::raw(uptime)]));

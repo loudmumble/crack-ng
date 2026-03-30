@@ -635,6 +635,7 @@ pub async fn run_orchestrator(args: &Args, state: Arc<Mutex<CrackState>>) {
 
     let mut s = state.lock().await;
     s.overall_status = "Finished".to_string();
+    s.end_time = Some(Local::now().timestamp());
     s.active_job_idx = None;
     if let Some(sn) = &args.session {
         let _ = save_session(sn, &s);
@@ -950,18 +951,26 @@ pub async fn run_cascade_orchestrator(
             s.cascade_completed_idx = stage_idx + 1;
         }
 
-        // Check if all jobs fully cracked
-        let all_done = {
+        // Check if all non-skipped jobs are fully cracked
+        let (all_done, any_cracked) = {
             let s = state.lock().await;
-            s.jobs
-                .iter()
-                .all(|j| j.cracked >= j.total_hashes || j.status.contains("Skipped"))
+            let non_skipped: Vec<&crate::state::Job> = s.jobs.iter().filter(|j| !j.status.contains("Skipped")).collect();
+            if non_skipped.is_empty() {
+                // All jobs were skipped (unidentified hashes, no -m flag) -- nothing to crack
+                (true, false)
+            } else {
+                let done = non_skipped.iter().all(|j| j.cracked >= j.total_hashes);
+                let cracked = non_skipped.iter().any(|j| j.cracked > 0);
+                (done, cracked)
+            }
         };
         if all_done {
             let mut s = state.lock().await;
-            s.push_log(
-                "[+] All hashes cracked! Skipping remaining cascade stages.".to_string(),
-            );
+            if any_cracked {
+                s.push_log("[+] All hashes cracked! Skipping remaining cascade stages.".to_string());
+            } else {
+                s.push_log("[*] No actionable jobs remaining. Ending cascade.".to_string());
+            }
             break;
         }
 
@@ -979,6 +988,7 @@ pub async fn run_cascade_orchestrator(
         }
     }
     s.overall_status = "Finished".to_string();
+    s.end_time = Some(Local::now().timestamp());
     s.active_job_idx = None;
     s.cascade_stage = None;
     if let Some(sn) = &args.session {
