@@ -321,8 +321,8 @@ fn parse_jtr_line(
 }
 
 /// Harvest cracked results from JtR by running `john --show` after execution.
-/// This is the definitive way to get hash:password mappings from JtR, since its
-/// real-time stdout format doesn't include the original hash.
+/// Falls back to potfile cross-referencing when `--show` returns `?` as the hash
+/// (which happens for raw hash formats without usernames).
 fn harvest_jtr_results(
     s: &mut CrackState,
     job_idx: usize,
@@ -350,34 +350,54 @@ fn harvest_jtr_results(
         }
     };
 
+    // Build a set of original hashes from the hash file for potfile cross-referencing.
+    // Lowercased for case-insensitive matching against potfile entries.
+    let original_hashes: std::collections::HashSet<String> =
+        std::fs::read_to_string(hash_file)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.trim().to_lowercase())
+            .filter(|l| !l.is_empty())
+            .collect();
+
     let before = s.jobs[job_idx].cracked;
-    for line in output.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        // Skip JtR summary line: "N password hashes cracked, M left"
-        if line.contains("password hash") {
-            continue;
-        }
-        // JtR --show format: the password is the LAST colon-separated field.
-        // Use rfind to handle hashes that contain colons.
-        if let Some(sep_pos) = line.rfind(':') {
-            let hash_part = &line[..sep_pos];
-            let plain_part = &line[sep_pos + 1..];
-            if !hash_part.is_empty() && !plain_part.is_empty() {
-                let record = ExportRecord {
-                    hash: hash_part.to_string(),
-                    plaintext: plain_part.to_string(),
-                    algo: algo_name.to_string(),
-                    timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-                };
-                if s.insert_recovered(record) {
-                    s.jobs[job_idx].cracked += 1;
+
+    // Check if --show output contains `?` placeholders (raw hash formats).
+    // When JtR shows `?:plaintext`, it means the hash file had no username field,
+    // so we need to cross-reference with the potfile to recover the actual hashes.
+    let has_placeholder = output.lines().any(|l| {
+        let l = l.trim();
+        !l.is_empty() && !l.contains("password hash") && l.starts_with("?:")
+    });
+
+    if has_placeholder {
+        // Potfile cross-reference: read JtR potfiles and match against our hash file
+        harvest_from_potfiles(s, job_idx, &original_hashes, algo_name);
+    } else {
+        // Standard parsing: hash:plaintext from --show output
+        for line in output.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.contains("password hash") {
+                continue;
+            }
+            if let Some(sep_pos) = line.rfind(':') {
+                let hash_part = &line[..sep_pos];
+                let plain_part = &line[sep_pos + 1..];
+                if !hash_part.is_empty() && !plain_part.is_empty() {
+                    let record = ExportRecord {
+                        hash: hash_part.to_string(),
+                        plaintext: plain_part.to_string(),
+                        algo: algo_name.to_string(),
+                        timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                    };
+                    if s.insert_recovered(record) {
+                        s.jobs[job_idx].cracked += 1;
+                    }
                 }
             }
         }
     }
+
     let harvested = s.jobs[job_idx].cracked - before;
     if harvested > 0 {
         s.push_log(format!(
@@ -385,6 +405,147 @@ fn harvest_jtr_results(
             harvested, algo_name
         ));
     }
+}
+
+/// Cross-reference JtR potfiles against a set of original hashes to recover
+/// hash:plaintext mappings. JtR potfile entries may have format prefixes like
+/// `$dynamic_0$hash:plaintext` that need to be stripped to match raw hashes.
+fn harvest_from_potfiles(
+    s: &mut CrackState,
+    job_idx: usize,
+    original_hashes: &std::collections::HashSet<String>,
+    algo_name: &str,
+) {
+    let mut potfile_paths = Vec::new();
+
+    // JtR stores pot in its run directory ($JOHN/john.pot)
+    if let Ok(john_path) = std::process::Command::new("which")
+        .arg("john")
+        .output()
+    {
+        if john_path.status.success() {
+            let john_bin = String::from_utf8_lossy(&john_path.stdout).trim().to_string();
+            let john_dir = std::path::Path::new(&john_bin)
+                .parent()
+                .unwrap_or(std::path::Path::new("."));
+            let pot = john_dir.join("john.pot");
+            if pot.exists() {
+                potfile_paths.push(pot);
+            }
+            // If it's a wrapper script, also check the actual binary's directory
+            if let Ok(content) = std::fs::read_to_string(&john_bin) {
+                for line in content.lines() {
+                    if line.contains("exec ") || line.contains("john") {
+                        // Extract path from "exec /path/to/john" pattern
+                        for word in line.split_whitespace() {
+                            if word.contains("/john") && !word.starts_with('#') {
+                                let real_dir = std::path::Path::new(word)
+                                    .parent()
+                                    .unwrap_or(std::path::Path::new("."));
+                                let pot = real_dir.join("john.pot");
+                                if pot.exists() {
+                                    potfile_paths.push(pot);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Also check standard locations
+    if let Some(home) = home::home_dir() {
+        let pot = home.join(".john").join("john.pot");
+        if pot.exists() {
+            potfile_paths.push(pot);
+        }
+    }
+
+    // Deduplicate
+    potfile_paths.sort();
+    potfile_paths.dedup();
+
+    for pot_path in &potfile_paths {
+        let content = match std::fs::read_to_string(pot_path) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        for line in content.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            // Potfile format: [prefix$]hash:plaintext
+            // Split on LAST colon to get plaintext
+            if let Some(sep_pos) = line.rfind(':') {
+                let hash_part = &line[..sep_pos];
+                let plain_part = &line[sep_pos + 1..];
+                if hash_part.is_empty() || plain_part.is_empty() {
+                    continue;
+                }
+                // Strip JtR format prefix (e.g. "$dynamic_0$" for raw-md5)
+                // These prefixes follow the pattern: $format_name$actual_hash
+                let raw_hash = strip_jtr_prefix(hash_part);
+                if original_hashes.contains(&raw_hash.to_lowercase()) {
+                    let record = ExportRecord {
+                        hash: raw_hash.to_string(),
+                        plaintext: plain_part.to_string(),
+                        algo: algo_name.to_string(),
+                        timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                    };
+                    if s.insert_recovered(record) {
+                        s.jobs[job_idx].cracked += 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Strip JtR format prefix from a potfile hash entry.
+/// JtR prefixes hashes in the potfile with `$format$` identifiers:
+///   `$dynamic_0$5f4dcc3b...` -> `5f4dcc3b...`
+///   `$SHA256$abc123...` -> `abc123...`
+/// For structured hashes ($6$, $2a$, $krb5tgs$, etc.) the prefix IS part of
+/// the hash, so we only strip prefixes that JtR adds for "raw" hash formats
+/// where the original input was a bare hex string.
+fn strip_jtr_prefix(hash: &str) -> &str {
+    if !hash.starts_with('$') {
+        return hash;
+    }
+    // Known JtR potfile prefixes for raw/simple hash formats.
+    // These are added by JtR and not part of the original hash.
+    const RAW_PREFIXES: &[&str] = &[
+        "$dynamic_",  // $dynamic_0$ (raw-md5), $dynamic_26$ (raw-sha1), etc.
+        "$SHA256$",
+        "$SHA512$",
+        "$SHA384$",
+        "$SHA$",      // raw-sha1 alternate
+        "$MD5$",
+        "$MD4$",
+        "$NT$",
+        "$LM$",
+        "$HEX$",
+        "$LION$",
+        "$MYSQLSHA1$",
+        "$oracle11$",
+        "$mssql05$",
+        "$mssql$",
+    ];
+    for prefix in RAW_PREFIXES {
+        if let Some(stripped) = hash.strip_prefix(prefix) {
+            // For $dynamic_N$ the closing $ comes after the number
+            if *prefix == "$dynamic_" {
+                if let Some(end) = hash[1..].find('$') {
+                    return &hash[end + 2..];
+                }
+            } else {
+                return stripped;
+            }
+        }
+    }
+    hash
 }
 
 // ---------------------------------------------------------------------------
@@ -841,52 +1002,77 @@ pub async fn run_cascade_orchestrator(
                 });
 
                 if let Some((text, sep)) = show_output {
-                    let mut s = state.lock().await;
-                    let before = s.jobs[i].cracked;
-                    for line in text.lines() {
-                        let line = line.trim();
-                        if line.is_empty() {
-                            continue;
+                    // Check for JtR `?` placeholder (raw hash formats without usernames)
+                    let has_jtr_placeholder = sep == ':' && text.lines().any(|l| {
+                        let l = l.trim();
+                        !l.is_empty() && !l.contains("password hash") && l.starts_with("?:")
+                    });
+
+                    if has_jtr_placeholder {
+                        // Use potfile cross-reference for raw hash formats
+                        let original_hashes: std::collections::HashSet<String> =
+                            std::fs::read_to_string(&hash_file)
+                                .unwrap_or_default()
+                                .lines()
+                                .map(|l| l.trim().to_lowercase())
+                                .filter(|l| !l.is_empty())
+                                .collect();
+                        let mut s = state.lock().await;
+                        let before = s.jobs[i].cracked;
+                        harvest_from_potfiles(&mut s, i, &original_hashes, &algo_name);
+                        let stage_recovered = s.jobs[i].cracked - before;
+                        if stage_recovered > 0 {
+                            s.push_log(format!(
+                                "[+] Potfile: recovered {} hashes for {} via potfile cross-reference",
+                                stage_recovered, algo_name
+                            ));
                         }
-                        // Skip JtR summary line: "N password hashes cracked, M left"
-                        if line.contains("password hash") {
-                            continue;
-                        }
-                        if !line.contains(sep) {
-                            continue;
-                        }
-                        // Hashcat uses tab separator (unambiguous). JtR uses ':' where
-                        // the password is the LAST field -- use rfind to handle
-                        // hashes that contain colons (NetNTLMv2, shadow, etc.).
-                        let (hash_part, plain_part) = if sep == HASHCAT_SEPARATOR {
-                            let parts: Vec<&str> = line.splitn(2, sep).collect();
-                            if parts.len() == 2 { (parts[0], parts[1]) } else { continue }
-                        } else {
-                            if let Some(pos) = line.rfind(sep) {
+                    } else {
+                        let mut s = state.lock().await;
+                        let before = s.jobs[i].cracked;
+                        for line in text.lines() {
+                            let line = line.trim();
+                            if line.is_empty() {
+                                continue;
+                            }
+                            // Skip JtR summary line: "N password hashes cracked, M left"
+                            if line.contains("password hash") {
+                                continue;
+                            }
+                            if !line.contains(sep) {
+                                continue;
+                            }
+                            // Hashcat uses tab separator (unambiguous). JtR uses ':' where
+                            // the password is the LAST field -- use rfind to handle
+                            // hashes that contain colons (NetNTLMv2, shadow, etc.).
+                            let (hash_part, plain_part) = if sep == HASHCAT_SEPARATOR {
+                                let parts: Vec<&str> = line.splitn(2, sep).collect();
+                                if parts.len() == 2 { (parts[0], parts[1]) } else { continue }
+                            } else if let Some(pos) = line.rfind(sep) {
                                 (&line[..pos], &line[pos + 1..])
                             } else {
                                 continue
-                            }
-                        };
-                        if !hash_part.is_empty() {
-                            let record = ExportRecord {
-                                hash: hash_part.to_string(),
-                                plaintext: plain_part.to_string(),
-                                algo: algo_name.clone(),
-                                timestamp: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
                             };
-                            if s.insert_recovered(record) {
-                                s.jobs[i].cracked += 1;
+                            if !hash_part.is_empty() {
+                                let record = ExportRecord {
+                                    hash: hash_part.to_string(),
+                                    plaintext: plain_part.to_string(),
+                                    algo: algo_name.clone(),
+                                    timestamp: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                                };
+                                if s.insert_recovered(record) {
+                                    s.jobs[i].cracked += 1;
+                                }
                             }
                         }
-                    }
-                    let stage_recovered = s.jobs[i].cracked - before;
-                    let engine_name = if sep == HASHCAT_SEPARATOR { "hashcat" } else { "john" };
-                    if stage_recovered > 0 {
-                        s.push_log(format!(
-                            "[+] Potfile: recovered {} hashes for {} via {} --show",
-                            stage_recovered, algo_name, engine_name
-                        ));
+                        let stage_recovered = s.jobs[i].cracked - before;
+                        let engine_name = if sep == HASHCAT_SEPARATOR { "hashcat" } else { "john" };
+                        if stage_recovered > 0 {
+                            s.push_log(format!(
+                                "[+] Potfile: recovered {} hashes for {} via {} --show",
+                                stage_recovered, algo_name, engine_name
+                            ));
+                        }
                     }
                 }
             }
