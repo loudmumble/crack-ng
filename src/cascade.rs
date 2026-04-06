@@ -23,21 +23,39 @@ pub enum CascadeStage {
     },
 }
 
-pub fn build_default_cascade(wordlists: &[WordlistInfo], rules: &[PathBuf]) -> CascadeConfig {
+pub fn build_default_cascade(
+    user_wordlist: Option<&PathBuf>,
+    wordlists: &[WordlistInfo],
+    rules: &[PathBuf],
+) -> CascadeConfig {
     let mut stages = vec![CascadeStage::PotfileCheck];
 
-    // Stage 1: Best wordlist + fast rules (best64.rule)
-    if let Some(wl) = wordlists.first() {
-        let fast_rule = rules
-            .iter()
-            .find(|r| r.file_name().map(|f| f == "best64.rule").unwrap_or(false));
+    // Stage 1: User-provided wordlist (no rules -- raw, as the user intended)
+    if let Some(wl) = user_wordlist {
         stages.push(CascadeStage::WordlistAttack {
-            wordlist: wl.path.clone(),
-            rules: fast_rule.cloned(),
+            wordlist: wl.clone(),
+            rules: None,
         });
     }
 
-    // Stage 2: Best wordlist + deep rules (dive.rule)
+    // Stage 2: Best auto-discovered wordlist + fast rules (best64.rule)
+    if let Some(wl) = wordlists.first() {
+        // Skip if the user wordlist is the same file (avoid duplicate stage)
+        let dominated = user_wordlist.is_some_and(|uw| {
+            uw.canonicalize().ok() == wl.path.canonicalize().ok()
+        });
+        let fast_rule = rules
+            .iter()
+            .find(|r| r.file_name().map(|f| f == "best64.rule").unwrap_or(false));
+        if !dominated || fast_rule.is_some() {
+            stages.push(CascadeStage::WordlistAttack {
+                wordlist: wl.path.clone(),
+                rules: fast_rule.cloned(),
+            });
+        }
+    }
+
+    // Stage 3: Best auto-discovered wordlist + deep rules (dive.rule)
     if let Some(wl) = wordlists.first() {
         let deep_rule = rules
             .iter()
@@ -50,7 +68,7 @@ pub fn build_default_cascade(wordlists: &[WordlistInfo], rules: &[PathBuf]) -> C
         }
     }
 
-    // Stage 3: Common password masks
+    // Common password masks
     stages.push(CascadeStage::MaskAttack {
         masks: vec![
             "?u?l?l?l?l?l?d?d".into(),
@@ -62,7 +80,7 @@ pub fn build_default_cascade(wordlists: &[WordlistInfo], rules: &[PathBuf]) -> C
         ],
     });
 
-    // Stage 4: Incremental brute force
+    // Incremental brute force (last resort)
     stages.push(CascadeStage::IncrementalBrute {
         min_len: 1,
         max_len: 8,

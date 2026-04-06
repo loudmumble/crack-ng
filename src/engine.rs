@@ -762,19 +762,28 @@ pub async fn run_orchestrator(args: &Args, state: Arc<Mutex<CrackState>>) {
 
         let job = state.lock().await.jobs[i].clone();
 
+        // Resolve user wordlist: decompress if needed (engines can't read .gz/.bz2/.xz)
+        let resolved_wordlist: Option<std::path::PathBuf> = args.wordlist.as_ref().map(|w| {
+            if crate::wordlist::is_compressed(w) {
+                crate::wordlist::decompress_path(w).unwrap_or_else(|| w.clone())
+            } else {
+                w.clone()
+            }
+        });
+
         let (cmd, is_hashcat) = if let (true, Some(mode)) = (use_gpu, &job.hashcat_mode) {
             let mut c = Command::new("hashcat");
             c.arg("-m").arg(mode);
             if let Some(a) = &args.attack_mode {
                 c.arg("-a").arg(a);
-            } else if args.wordlist.is_some() {
+            } else if resolved_wordlist.is_some() {
                 c.arg("-a").arg("0");
             } else {
                 c.arg("-a").arg("3");
                 c.arg("?a?a?a?a?a?a");
             }
             c.arg(&job.hash_file_path);
-            if let Some(w) = &args.wordlist {
+            if let Some(w) = &resolved_wordlist {
                 c.arg(w);
             }
             c.arg("--status").arg("--status-json").arg("--status-timer=5").arg("--quiet");
@@ -789,7 +798,7 @@ pub async fn run_orchestrator(args: &Args, state: Arc<Mutex<CrackState>>) {
             if let Some(fmt) = &job.jtr_format {
                 c.arg(format!("--format={}", fmt));
             }
-            if let Some(w) = &args.wordlist {
+            if let Some(w) = &resolved_wordlist {
                 c.arg(format!("--wordlist={}", w.display()));
             }
             for a in &args.passthrough {

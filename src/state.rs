@@ -113,6 +113,11 @@ pub struct Args {
     #[arg(long, help_heading = "Info")]
     pub list_modes: bool,
 
+    /// Extra directories to scan for wordlists (recursive). Repeatable.
+    /// Also reads CRACK_NG_WORDLIST_DIRS (colon-separated paths).
+    #[arg(long, value_name = "DIR", help_heading = "Input")]
+    pub wordlist_dir: Vec<PathBuf>,
+
     /// Scan system for available wordlists and rule files, then exit
     #[arg(long, help_heading = "Info")]
     pub discover_wordlists: bool,

@@ -90,13 +90,14 @@ async fn main() -> Result<()> {
 
     // --discover-wordlists: print wordlists and exit
     if args.discover_wordlists {
-        let wls = wordlist::discover_wordlists();
+        let wls = wordlist::discover_wordlists(&args.wordlist_dir);
         let rules = wordlist::find_rules();
         println!("[*] Discovered {} wordlists:\n", wls.len());
         println!("  {:<35} {:>10}  Path", "Name", "Size");
         println!("  {}", "-".repeat(75));
         for wl in &wls {
-            println!("  {:<35} {:>10}  {}", wl.name, format_size(wl.size_bytes), wl.path.display());
+            let flag = if wl.compressed { " [compressed]" } else { "" };
+            println!("  {:<35} {:>10}  {}{}", wl.name, format_size(wl.size_bytes), wl.path.display(), flag);
         }
         println!("\n[*] Discovered {} rule files:\n", rules.len());
         for r in &rules {
@@ -104,6 +105,18 @@ async fn main() -> Result<()> {
             let size = r.metadata().map(|m| format_size(m.len())).unwrap_or_else(|_| "?".into());
             println!("  {:<35} {:>10}  {}", name, size, r.display());
         }
+        println!("\n[*] Search directories (scanned recursively):");
+        println!("  Default: ~/wordlists, ~/SecLists, /usr/share/wordlists, /usr/share/seclists, /opt/wordlists");
+        if !args.wordlist_dir.is_empty() {
+            for d in &args.wordlist_dir {
+                println!("  --wordlist-dir: {}", d.display());
+            }
+        }
+        if let Ok(env_dirs) = std::env::var("CRACK_NG_WORDLIST_DIRS") {
+            println!("  CRACK_NG_WORDLIST_DIRS: {}", env_dirs);
+        }
+        println!("\n  Add custom dirs: --wordlist-dir /path/to/dir (repeatable)");
+        println!("  Or set:          export CRACK_NG_WORDLIST_DIRS=/path1:/path2");
         return Ok(());
     }
 
@@ -402,10 +415,33 @@ async fn main() -> Result<()> {
 
     // Discover wordlists if cascade mode
     let cascade_config = if args.cascade {
-        let wls = wordlist::discover_wordlists();
+        let mut wls = wordlist::discover_wordlists(&args.wordlist_dir);
         let rules = wordlist::find_rules();
+        let compressed_count = wls.iter().filter(|w| w.compressed).count();
         initial_state.push_log(format!("[*] Cascade: discovered {} wordlists, {} rule files", wls.len(), rules.len()));
-        let config = cascade::build_default_cascade(&wls, &rules);
+
+        // Decompress any compressed wordlists (e.g. rockyou.txt.gz) so engines can read them
+        if compressed_count > 0 {
+            initial_state.push_log(format!("[*] Decompressing {} compressed wordlists...", compressed_count));
+            for wl in &mut wls {
+                if wl.compressed {
+                    if let Some(decompressed) = wordlist::decompress_wordlist(wl) {
+                        let size = decompressed.metadata().map(|m| m.len()).unwrap_or(0);
+                        initial_state.push_log(format!("[+] Decompressed {} -> {} ({})", wl.name, decompressed.display(), format_size(size)));
+                        wl.path = decompressed;
+                        wl.size_bytes = size;
+                        wl.compressed = false;
+                    } else {
+                        initial_state.push_log(format!("[!] Failed to decompress {}, skipping", wl.name));
+                    }
+                }
+            }
+            // Re-sort after decompression changed sizes
+            wls.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+            // Remove still-compressed entries (failed decompression)
+            wls.retain(|w| !w.compressed);
+        }
+        let config = cascade::build_default_cascade(args.wordlist.as_ref(), &wls, &rules);
         // Build structured cascade plan for the Strategy tab
         initial_state.cascade_plan = config.stages.iter().enumerate().map(|(i, stage)| {
             let label = match stage {
