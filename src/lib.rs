@@ -9,3 +9,4 @@ pub mod wordlist;
 pub mod cascade;
 pub mod mask;
 pub mod report;
+pub mod mcp;

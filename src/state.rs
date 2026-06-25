@@ -129,6 +129,10 @@ pub struct Args {
     /// Extra arguments passed directly to the cracking engine (after --)
     #[arg(last = true, help_heading = "Engine")]
     pub passthrough: Vec<String>,
+
+    /// Run as an MCP (Model Context Protocol) stdio server for AI agent integration
+    #[arg(long = "mcp-server", help_heading = "Integration")]
+    pub mcp_server: bool,
 }
 
 #[derive(Debug, Clone)]

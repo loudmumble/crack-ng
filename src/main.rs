@@ -37,6 +37,11 @@ use crack_ng::report;
 async fn main() -> Result<()> {
     let mut args = Args::parse();
 
+    // Agentic surface: run the stdio MCP server and exit before the cracking flow.
+    if args.mcp_server {
+        return crack_ng::mcp::run();
+    }
+
     // Merge positional arguments into flag fields.
     // Positionals fill hashes first, then wordlist, only if the corresponding flag wasn't used.
     {
