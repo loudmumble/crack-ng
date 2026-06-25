@@ -1,5 +1,18 @@
 # CLAUDE.md -- crack-ng Agent Context
 
+## Verification Protocol
+When I say 'verify' or 'run a loop', systematically: 1) Build the project first, 2) Test each feature end-to-end, 3) Only claim 'done' after actual verification with evidence. NEVER claim something works without running it.
+
+## Environment
+- Primary language: Go. Ensure `go` is on PATH before starting work.
+- Always check for existing tokens/credentials in environment variables before asking the user.
+- Build ALL targets in Makefile, not a subset.
+
+## Communication Rules
+- Do NOT speculate about causes (VPN, routing, etc.) — investigate actual code first.
+- Do NOT add licenses, co-author attributions, or other metadata without explicit permission.
+- When asked to make a simple change, make the change immediately. Do not explore the codebase first.
+
 ## Project Overview
 
 Rust CLI tool that orchestrates Hashcat and John the Ripper for automated hash cracking. Single binary, multi-module (~4300 lines), ratatui TUI. Identifies 62 hash types, auto-tunes GPU parameters.

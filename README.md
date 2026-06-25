@@ -401,4 +401,4 @@ ssh://git@gitlab.loudmumble.com:2424/loudmumble/crack-ng.git
 
 ## License
 
-Internal project. All rights reserved.
+GNU Affero General Public License v3.0 — see [LICENSE](LICENSE).

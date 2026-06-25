@@ -2,6 +2,7 @@
 name = "crack-ng"
 version = "1.0.0"
 edition = "2021"
+license = "AGPL-3.0-only"
 
 [dependencies]
 clap = { version = "4.4", features = ["derive"] }
