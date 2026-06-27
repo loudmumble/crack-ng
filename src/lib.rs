@@ -10,3 +10,5 @@ pub mod cascade;
 pub mod mask;
 pub mod report;
 pub mod mcp;
+pub mod marshald;
+pub mod darkwarden;

@@ -37,6 +37,35 @@ use crack_ng::report;
 async fn main() -> Result<()> {
     let mut args = Args::parse();
 
+    // Fleet conformance: enroll with darkwarden and register with marshald
+    {
+        let data_dir = args.data_dir.clone();
+        let dw_url = args.dw_url.clone();
+        let dw_token = args.dw_token.clone();
+        let dw_ca = args.dw_ca.clone();
+        let marshald_url = args.marshald_url.clone();
+
+        tokio::spawn(async move {
+            // Darkwarden enrollment
+            if let Some(ref url) = dw_url {
+                let trust_ca: Option<Vec<u8>> = dw_ca.as_ref().map(|s: &String| s.as_bytes().to_vec());
+                let dw = crack_ng::darkwarden::DarkwardenClient::new(url, &data_dir, dw_token, trust_ca);
+                if let Ok(Some(svid)) = dw.enroll().await {
+                    println!("[*] darkwarden: enrolled as {}", svid.name);
+                    dw.start_auto_renewal();
+                }
+            }
+
+            // Marshald registration
+            if let Some(ref url) = marshald_url {
+                let mc = crack_ng::marshald::MarshaldClient::new(url, &data_dir);
+                if let Err(e) = mc.register().await {
+                    eprintln!("[!] marshald registration failed: {}", e);
+                }
+            }
+        });
+    }
+
     // Agentic surface: run the stdio MCP server and exit before the cracking flow.
     if args.mcp_server {
         return crack_ng::mcp::run();

@@ -133,6 +133,22 @@ pub struct Args {
     /// Run as an MCP (Model Context Protocol) stdio server for AI agent integration
     #[arg(long = "mcp-server", help_heading = "Integration")]
     pub mcp_server: bool,
+
+    // Fleet conformance flags
+    #[arg(long, help = "Darkwarden authority URL")]
+    pub dw_url: Option<String>,
+
+    #[arg(long, help = "Darkwarden join token")]
+    pub dw_token: Option<String>,
+
+    #[arg(long, help = "Darkwarden CA PEM")]
+    pub dw_ca: Option<String>,
+
+    #[arg(long, help = "Marshald URL")]
+    pub marshald_url: Option<String>,
+
+    #[arg(long, default_value = "~/.crack-ng", help = "Data directory")]
+    pub data_dir: String,
 }
 
 #[derive(Debug, Clone)]
