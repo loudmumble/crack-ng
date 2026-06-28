@@ -12,7 +12,7 @@ Intelligent hash-cracking orchestrator that wraps Hashcat and John the Ripper in
 ## Installation
 
 ```bash
-git clone ssh://git@gitlab.loudmumble.com:2424/loudmumble/crack-ng.git
+git clone ssh://git@git.example.com/loudmumble/crack-ng.git
 cd crack-ng
 cargo build --release
 ```
@@ -396,7 +396,7 @@ rm -rf ~/.crack-ng
 ## Repository
 
 ```
-ssh://git@gitlab.loudmumble.com:2424/loudmumble/crack-ng.git
+ssh://git@git.example.com/loudmumble/crack-ng.git
 ```
 
 ## License
