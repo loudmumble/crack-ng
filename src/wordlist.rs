@@ -18,10 +18,15 @@ pub fn decompress_wordlist(wl: &WordlistInfo) -> Option<PathBuf> {
     decompress_path(&wl.path)
 }
 
-/// Decompress any compressed file (.gz, .bz2, .xz) to ~/.crack-ng/cache/.
+/// Decompress any compressed file (.gz, .bz2, .xz) to <data_dir>/cache/.
 /// Returns the decompressed path, or None if the file is not compressed or
-/// decompression fails. Idempotent: reuses cached result if it exists.
+/// decompression fails. Idempotent: reuses cached result if source metadata matches.
 pub fn decompress_path(path: &std::path::Path) -> Option<PathBuf> {
+    let cache_dir = crate::fs_util::get_data_dir().join("cache");
+    decompress_path_in_cache(path, &cache_dir)
+}
+
+pub fn decompress_path_in_cache(path: &std::path::Path, cache_dir: &std::path::Path) -> Option<PathBuf> {
     let ext = path.extension().and_then(|e| e.to_str())?;
     let decomp_cmd = match ext {
         "gz" => "gunzip",
@@ -30,13 +35,19 @@ pub fn decompress_path(path: &std::path::Path) -> Option<PathBuf> {
         _ => return None,
     };
 
-    let cache_dir = home::home_dir()?.join(".crack-ng").join("cache");
-    std::fs::create_dir_all(&cache_dir).ok()?;
+    crate::fs_util::ensure_private_dir(cache_dir).ok()?;
 
-    // Use a hash of the full canonical path as a prefix to avoid collisions
-    // between files with the same stem in different directories.
+    // Hash canonical path + source size + mtime to avoid collisions and stale caches.
     let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let path_hash = simple_hash(canonical.to_string_lossy().as_bytes());
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let cache_key_input = format!("{}|{}|{}", canonical.to_string_lossy(), meta.len(), mtime_secs);
+    let path_hash = simple_hash(cache_key_input.as_bytes());
     let stem = path.file_stem()?.to_string_lossy();
     let out_name = format!("{}_{}", path_hash, stem);
     let out_path = cache_dir.join(out_name);
@@ -45,19 +56,27 @@ pub fn decompress_path(path: &std::path::Path) -> Option<PathBuf> {
         return Some(out_path);
     }
 
+    let tmp_path = cache_dir.join(format!(
+        ".{}.tmp.{}",
+        path_hash,
+        std::process::id()
+    ));
+
+    let tmp_file = std::fs::File::create(&tmp_path).ok()?;
     let status = std::process::Command::new(decomp_cmd)
         .arg("-k")  // keep original
         .arg("-c")  // write to stdout
+        .arg("--")  // terminate flags so filenames starting with '-' are safe
         .arg(path)
-        .stdout(std::fs::File::create(&out_path).ok()?)
+        .stdout(tmp_file)
         .stderr(std::process::Stdio::null())
         .status()
         .ok()?;
 
-    if status.success() {
+    if status.success() && std::fs::rename(&tmp_path, &out_path).is_ok() {
         Some(out_path)
     } else {
-        let _ = std::fs::remove_file(&out_path);
+        let _ = std::fs::remove_file(&tmp_path);
         None
     }
 }
@@ -284,4 +303,32 @@ fn build_rule_dirs() -> Vec<PathBuf> {
     dirs.push(PathBuf::from("/opt/hashcat/rules"));
 
     dirs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_decompress_dash_prefixed_filename_and_cache() {
+        let dir = TempDir::new().unwrap();
+        let cache_dir = dir.path().join("cache");
+
+        let raw = dir.path().join("-weird.txt");
+        std::fs::write(&raw, "alpha\nbeta\ngamma\n").unwrap();
+        let gz_status = Command::new("gzip")
+            .arg("-k")
+            .arg("--")
+            .arg(&raw)
+            .status();
+        if !matches!(gz_status, Ok(s) if s.success()) {
+            return; // skip if gzip not installed
+        }
+        let gz_path = dir.path().join("-weird.txt.gz");
+        let out = decompress_path_in_cache(&gz_path, &cache_dir)
+            .expect("should decompress -leading filename");
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "alpha\nbeta\ngamma\n");
+    }
 }

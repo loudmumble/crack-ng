@@ -2,6 +2,15 @@ use crate::state::CrackState;
 use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
+pub struct PasswordReuseStat {
+    pub mask: String,
+    pub length: usize,
+    pub account_count: usize,
+    pub hash_count: usize,
+    pub sample_accounts: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct CrackReport {
     pub total_hashes: usize,
     pub total_cracked: usize,
@@ -11,6 +20,8 @@ pub struct CrackReport {
     pub top_base_words: Vec<(String, usize)>,
     pub top_masks: Vec<(String, usize)>,
     pub policy_compliance: PolicyStats,
+    pub reused_passwords: Vec<PasswordReuseStat>,
+    pub total_reused_accounts: usize,
     pub duration: std::time::Duration,
     /// Active job ETA (None when finished or no active job)
     pub eta: Option<String>,
@@ -103,6 +114,9 @@ pub fn generate_report(state: &CrackState) -> CrackReport {
     // Policy compliance
     let policy_compliance = compute_policy_stats(&plaintexts);
 
+    // Password reuse analysis (across accounts & hashes sharing the same plaintext)
+    let (reused_passwords, total_reused_accounts) = compute_password_reuse(&state.recovered);
+
     // Stage ETA: hashcat's current attack ETA + avg * future attacks
     let eta = if state.overall_status != "Finished" {
         let (done, total, last_ts) = state.stage_attack_progress;
@@ -164,9 +178,63 @@ pub fn generate_report(state: &CrackState) -> CrackReport {
         top_base_words,
         top_masks,
         policy_compliance,
+        reused_passwords,
+        total_reused_accounts,
         duration,
         eta,
     }
+}
+
+fn compute_password_reuse(
+    recovered: &[crate::state::ExportRecord],
+) -> (Vec<PasswordReuseStat>, usize) {
+    // Group by plaintext: track distinct accounts and distinct hashes
+    let mut by_plain: HashMap<&str, (Vec<String>, usize)> = HashMap::new();
+    for rec in recovered {
+        let entry = by_plain.entry(rec.plaintext.as_str()).or_insert_with(|| (Vec::new(), 0));
+        entry.1 += 1;
+        for acct in &rec.accounts {
+            if !entry.0.contains(acct) {
+                entry.0.push(acct.clone());
+            }
+        }
+    }
+
+    let mut stats = Vec::new();
+    let mut total_reused_accounts = 0usize;
+
+    for (pw, (accounts, hash_count)) in by_plain {
+        let effective_count = accounts.len().max(hash_count);
+        if effective_count >= 2 {
+            total_reused_accounts += effective_count;
+            let mask: String = pw
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_uppercase() {
+                        "?u"
+                    } else if c.is_ascii_lowercase() {
+                        "?l"
+                    } else if c.is_ascii_digit() {
+                        "?d"
+                    } else {
+                        "?s"
+                    }
+                })
+                .collect();
+            let sample_accounts = accounts.into_iter().take(5).collect();
+            stats.push(PasswordReuseStat {
+                mask,
+                length: pw.chars().count(),
+                account_count: effective_count,
+                hash_count,
+                sample_accounts,
+            });
+        }
+    }
+
+    stats.sort_by(|a, b| b.account_count.cmp(&a.account_count).then_with(|| b.hash_count.cmp(&a.hash_count)));
+    stats.truncate(15);
+    (stats, total_reused_accounts)
 }
 
 fn compute_length_distribution(plaintexts: &[String]) -> Vec<(usize, usize)> {
@@ -301,7 +369,7 @@ pub fn render_html(report: &CrackReport) -> String {
     // Header
     html.push_str("<div class=\"container\">\n");
     html.push_str("<h1>crack-ng Password Audit Report</h1>\n");
-    let eta_str = report.eta.as_ref().map(|e| format!(" | ETA: {}", e)).unwrap_or_default();
+    let eta_str = report.eta.as_ref().map(|e| format!(" | ETA: {}", html_escape(e))).unwrap_or_default();
     html.push_str(&format!(
         "<p class=\"meta\">Generated: {} | Duration: {}s{}</p>\n",
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
@@ -401,6 +469,30 @@ pub fn render_html(report: &CrackReport) -> String {
     html.push_str("</table>\n");
     html.push_str("<p class=\"note\">Policy: Higher percentages indicate MORE passwords that are easily cracked despite meeting that criterion.</p>\n");
 
+    // Password reuse analysis
+    if !report.reused_passwords.is_empty() {
+        html.push_str(&format!(
+            "<h2>Password Reuse Analysis ({} accounts sharing passwords)</h2>\n<table>\n",
+            report.total_reused_accounts
+        ));
+        html.push_str("<tr><th>Mask</th><th>Length</th><th>Accounts</th><th>Sample Accounts</th></tr>\n");
+        for item in &report.reused_passwords {
+            let accts = if item.sample_accounts.is_empty() {
+                format!("{} hashes", item.hash_count)
+            } else {
+                item.sample_accounts.join(", ")
+            };
+            html.push_str(&format!(
+                "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td></tr>\n",
+                html_escape(&item.mask),
+                item.length,
+                item.account_count,
+                html_escape(&accts)
+            ));
+        }
+        html.push_str("</table>\n");
+    }
+
     html.push_str("</div>\n</body>\n</html>");
     html
 }
@@ -461,6 +553,25 @@ pub fn render_text(report: &CrackReport) -> String {
         p.meets_complexity
     ));
 
+    if !report.reused_passwords.is_empty() {
+        out.push_str(&format!(
+            "\nPassword Reuse ({} accounts sharing passwords)\n{}\n",
+            report.total_reused_accounts,
+            "-".repeat(30)
+        ));
+        for item in &report.reused_passwords {
+            let accts = if item.sample_accounts.is_empty() {
+                format!("{} hashes", item.hash_count)
+            } else {
+                item.sample_accounts.join(", ")
+            };
+            out.push_str(&format!(
+                "  {:20} ({} accts)  {}\n",
+                item.mask, item.account_count, accts
+            ));
+        }
+    }
+
     out
 }
 
@@ -486,3 +597,40 @@ code { background: #16213e; padding: 2px 6px; border-radius: 3px; font-size: 0.9
 .hist-label { font-size: 0.8em; margin-top: 4px; color: #888; }
 .note { font-size: 0.85em; color: #888; margin-top: 10px; font-style: italic; }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::ExportRecord;
+
+    #[test]
+    fn test_password_reuse_analytics_html_and_text() {
+        let mut st = CrackState::default();
+        st.register_account("8846F7EAEE8FB117AD06BDD830B7586C", "CORP\\alice".into());
+        st.register_account("8846f7eaee8fb117ad06bdd830b7586c", "CORP\\bob".into());
+        st.insert_recovered(ExportRecord {
+            hash: "8846f7eaee8fb117ad06bdd830b7586c".into(),
+            plaintext: "Password1!".into(),
+            algo: "NTLM".into(),
+            timestamp: "2026-01-01 00:00:00".into(),
+            ..Default::default()
+        });
+
+        assert_eq!(st.recovered[0].accounts, vec!["CORP\\alice", "CORP\\bob"]);
+
+        let rpt = generate_report(&st);
+        assert_eq!(rpt.total_reused_accounts, 2);
+        assert_eq!(rpt.reused_passwords.len(), 1);
+        assert_eq!(rpt.reused_passwords[0].account_count, 2);
+        assert_eq!(rpt.reused_passwords[0].mask, "?u?l?l?l?l?l?l?l?d?s");
+
+        let html = render_html(&rpt);
+        assert!(html.contains("Password Reuse Analysis"));
+        assert!(html.contains("CORP\\alice, CORP\\bob"));
+        // Raw plaintext must not be leaked in the HTML reuse table
+        assert!(!html.contains("Password1!"));
+
+        let text = render_text(&rpt);
+        assert!(text.contains("Password Reuse (2 accounts sharing passwords)"));
+    }
+}

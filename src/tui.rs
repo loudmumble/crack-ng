@@ -17,6 +17,23 @@ use anyhow::Result;
 use std::{fs, path::PathBuf};
 use chrono::Local;
 
+fn format_hash_with_accounts(r: &ExportRecord) -> String {
+    if r.accounts.is_empty() {
+        r.hash.clone()
+    } else if r.accounts.len() == 1 {
+        format!("{} ({})", r.hash, r.accounts[0])
+    } else {
+        format!("{} ({} accts: {})", r.hash, r.accounts.len(), r.accounts[0])
+    }
+}
+
+fn record_matches_query(r: &ExportRecord, query_lower: &str) -> bool {
+    r.hash.to_lowercase().contains(query_lower)
+        || r.plaintext.to_lowercase().contains(query_lower)
+        || r.algo.to_lowercase().contains(query_lower)
+        || r.accounts.iter().any(|a| a.to_lowercase().contains(query_lower))
+}
+
 fn format_duration_short(secs: i64) -> String {
     if secs < 60 {
         format!("{}s ", secs)
@@ -49,7 +66,7 @@ pub fn draw_main_ui(f: &mut Frame, s: &CrackState, session_name: &Option<String>
     let titles = [" [1] Dashboard ", " [2] Jobs ", " [3] Recovered ", " [4] Report ", " [5] Strategy "];
     let tabs = Tabs::new(titles.iter().cloned().map(Line::from).collect::<Vec<_>>())
         .select(s.active_tab)
-        .block(Block::default().borders(Borders::ALL).border_type(BorderType::Rounded).title(format!(" crack-ng v1.0.0{} ", session_txt)).title_alignment(Alignment::Center))
+        .block(Block::default().borders(Borders::ALL).border_type(BorderType::Rounded).title(format!(" crack-ng v{}{} ", env!("CARGO_PKG_VERSION"), session_txt)).title_alignment(Alignment::Center))
         .highlight_style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
         .divider(Span::raw("|"));
     f.render_widget(tabs, chunks[0]);
@@ -156,13 +173,12 @@ pub fn draw_main_ui(f: &mut Frame, s: &CrackState, session_name: &Option<String>
                     return true;
                 }
                 let q = s.search_query.to_lowercase();
-                r.hash.to_lowercase().contains(&q)
-                    || r.plaintext.to_lowercase().contains(&q)
-                    || r.algo.to_lowercase().contains(&q)
+                record_matches_query(r, &q)
             }).collect();
 
-            let rows: Vec<Row> = filtered.iter().map(|r| {
-                Row::new(vec![r.timestamp.clone(), r.algo.clone(), r.hash.clone(), r.plaintext.clone()]).style(Style::default().fg(Color::Green))
+            let max_visible = (content_area.height as usize).saturating_sub(4).max(1);
+            let rows: Vec<Row> = filtered.iter().take(max_visible).map(|r| {
+                Row::new(vec![r.timestamp.clone(), r.algo.clone(), format_hash_with_accounts(r), r.plaintext.clone()]).style(Style::default().fg(Color::Green))
             }).collect();
             let title = if s.search_query.is_empty() {
                 format!(" Recovered Database ({}) -- newest first ", s.recovered.len())
@@ -335,18 +351,23 @@ struct SessionInfo {
     jobs: usize,
     recovered: usize,
     algos: String,
+    records: Vec<ExportRecord>,
 }
 
 fn detect_tool(name: &str) -> (bool, String) {
-    // Probe directly -- avoids shell and works on all POSIX systems
+    // John the Ripper does not support `--version` (exits 1); use `--list=build-info`.
+    let probe_arg = if name == "john" {
+        "--list=build-info"
+    } else {
+        "--version"
+    };
     match std::process::Command::new(name)
-        .arg("--version")
+        .arg(probe_arg)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
     {
         Ok(s) if s.success() => {
-            // Resolve path via which (safe: name is always a hardcoded literal)
             let path = std::process::Command::new("which")
                 .arg(name)
                 .output()
@@ -361,15 +382,15 @@ fn detect_tool(name: &str) -> (bool, String) {
 }
 
 fn detect_gpu() -> String {
-    match std::process::Command::new("nvidia-smi")
-        .arg("--query-gpu=name,memory.total")
-        .arg("--format=csv,noheader,nounits")
-        .output()
-    {
-        Ok(out) if out.status.success() => {
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
+    let hw = crate::engine::detect_hardware();
+    if hw.has_gpu {
+        if hw.gpu_memory_mb > 0 {
+            format!("{} ({} MB)", hw.gpu_name, hw.gpu_memory_mb)
+        } else {
+            hw.gpu_name
         }
-        _ => "No NVIDIA GPU detected".to_string(),
+    } else {
+        "No GPU detected (CPU mode)".to_string()
     }
 }
 
@@ -400,6 +421,7 @@ fn load_sessions() -> Vec<SessionInfo> {
                         jobs: state.jobs.len(),
                         recovered: state.recovered.len(),
                         algos: if algos.is_empty() { "-".into() } else { algos.join(", ") },
+                        records: state.recovered,
                     });
                 }
             }
@@ -488,6 +510,7 @@ pub async fn run_db_viewer(no_tui: bool, export_path: &Option<PathBuf>) -> Resul
 
     let mut active_tab: usize = 0; // 0=Home, 1=Sessions, 2=Recovered
     let mut session_idx: usize = 0;
+    let mut selected_session_idx: Option<usize> = None;
     let mut recovered_scroll: usize = 0;
     let mut show_help = false;
     let mut search_query = String::new();
@@ -495,6 +518,21 @@ pub async fn run_db_viewer(no_tui: bool, export_path: &Option<PathBuf>) -> Resul
     let mut search_active = false;
 
     loop {
+        let active_records: &[ExportRecord] = selected_session_idx
+            .and_then(|idx| sessions.get(idx))
+            .map(|s| s.records.as_slice())
+            .unwrap_or(&all_recovered);
+        let filtered_count = active_records
+            .iter()
+            .filter(|r| {
+                if search_query.is_empty() {
+                    return true;
+                }
+                let q = search_query.to_lowercase();
+                record_matches_query(r, &q)
+            })
+            .count();
+
         terminal.draw(|f| {
             let size = f.size();
             let chunks = Layout::default()
@@ -510,7 +548,7 @@ pub async fn run_db_viewer(no_tui: bool, export_path: &Option<PathBuf>) -> Resul
             let tabs = Tabs::new(tab_titles.iter().cloned().map(Line::from).collect::<Vec<_>>())
                 .select(active_tab)
                 .block(Block::default().borders(Borders::ALL).border_type(BorderType::Rounded)
-                    .title(" crack-ng v1.0.0 -- Hash Cracking Orchestrator")
+                    .title(format!(" crack-ng v{} -- Hash Cracking Orchestrator", env!("CARGO_PKG_VERSION")))
                     .title_alignment(Alignment::Center))
                 .highlight_style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
                 .divider(Span::raw("|"));
@@ -545,7 +583,7 @@ pub async fn run_db_viewer(no_tui: bool, export_path: &Option<PathBuf>) -> Resul
 
                     status_lines.push(Line::from(vec![
                         Span::styled("  GPU:      ", Style::default().fg(Color::DarkGray)),
-                        Span::styled(&gpu_info, Style::default().fg(if gpu_info.contains("No NVIDIA") { Color::DarkGray } else { Color::Cyan })),
+                        Span::styled(&gpu_info, Style::default().fg(if gpu_info.contains("No GPU") { Color::DarkGray } else { Color::Cyan })),
                     ]));
 
                     status_lines.push(Line::from(""));
@@ -639,27 +677,33 @@ pub async fn run_db_viewer(no_tui: bool, export_path: &Option<PathBuf>) -> Resul
                         chunks[1]
                     };
 
-                    let filtered: Vec<&ExportRecord> = all_recovered.iter().rev().filter(|r| {
+                    let filtered: Vec<&ExportRecord> = active_records.iter().rev().filter(|r| {
                         if search_query.is_empty() {
                             return true;
                         }
                         let q = search_query.to_lowercase();
-                        r.hash.to_lowercase().contains(&q)
-                            || r.plaintext.to_lowercase().contains(&q)
-                            || r.algo.to_lowercase().contains(&q)
+                        record_matches_query(r, &q)
                     }).collect();
 
                     let page_height = (content_area.height as usize).saturating_sub(4);
                     let visible_start = recovered_scroll.min(filtered.len().saturating_sub(1));
                     let visible_end = (visible_start + page_height).min(filtered.len());
                     let rows: Vec<Row> = filtered[visible_start..visible_end].iter().map(|r| {
-                        Row::new(vec![r.timestamp.clone(), r.algo.clone(), r.hash.clone(), r.plaintext.clone()])
+                        Row::new(vec![r.timestamp.clone(), r.algo.clone(), format_hash_with_accounts(r), r.plaintext.clone()])
                             .style(Style::default().fg(Color::Green))
                     }).collect();
+                    let scope_label = selected_session_idx
+                        .and_then(|idx| sessions.get(idx))
+                        .map(|s| format!("Session '{}'", s.name))
+                        .unwrap_or_else(|| "Recovered Credentials".to_string());
                     let title = if search_query.is_empty() {
-                        format!(" Recovered Credentials ({} unique) -- newest first ", total_recovered)
+                        if selected_session_idx.is_some() {
+                            format!(" {} ({}) -- Esc to show all ", scope_label, active_records.len())
+                        } else {
+                            format!(" {} ({} unique) -- newest first ", scope_label, total_recovered)
+                        }
                     } else {
-                        format!(" Recovered Credentials ({}/{} matched) ", filtered.len(), total_recovered)
+                        format!(" {} ({}/{} matched) ", scope_label, filtered.len(), active_records.len())
                     };
                     let widths = [Constraint::Percentage(15), Constraint::Percentage(15), Constraint::Percentage(35), Constraint::Percentage(35)];
                     let table = Table::new(rows, widths)
@@ -752,9 +796,18 @@ pub async fn run_db_viewer(no_tui: bool, export_path: &Option<PathBuf>) -> Resul
                         if !search_query.is_empty() {
                             search_query.clear();
                             recovered_scroll = 0;
+                        } else if selected_session_idx.is_some() {
+                            selected_session_idx = None;
+                            recovered_scroll = 0;
                         } else {
                             break;
                         }
+                    }
+                    KeyCode::Enter if active_tab == 1 && !sessions.is_empty() => {
+                        selected_session_idx = Some(session_idx);
+                        search_query.clear();
+                        recovered_scroll = 0;
+                        active_tab = 2;
                     }
                     KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
                     KeyCode::Char('?') => show_help = !show_help,
@@ -785,13 +838,13 @@ pub async fn run_db_viewer(no_tui: bool, export_path: &Option<PathBuf>) -> Resul
                     }
                     KeyCode::Down => {
                         if active_tab == 1 && !sessions.is_empty() && session_idx < sessions.len() - 1 { session_idx += 1; }
-                        if active_tab == 2 && recovered_scroll + 1 < all_recovered.len() { recovered_scroll += 1; }
+                        if active_tab == 2 && recovered_scroll + 1 < filtered_count { recovered_scroll += 1; }
                     }
                     KeyCode::PageUp => {
                         if active_tab == 2 { recovered_scroll = recovered_scroll.saturating_sub(20); }
                     }
                     KeyCode::PageDown => {
-                        if active_tab == 2 { recovered_scroll = (recovered_scroll + 20).min(all_recovered.len().saturating_sub(1)); }
+                        if active_tab == 2 { recovered_scroll = (recovered_scroll + 20).min(filtered_count.saturating_sub(1)); }
                     }
                     _ => {}
                 }
@@ -805,4 +858,61 @@ pub async fn run_db_viewer(no_tui: bool, export_path: &Option<PathBuf>) -> Resul
     terminal.show_cursor()?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::Job;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    #[test]
+    fn test_draw_main_ui_all_tabs_and_help_overlay() {
+        let mut st = CrackState {
+            overall_status: "Cascade Running".into(),
+            start_time: Some(1_700_000_000),
+            cascade_stage: Some("Stage 1/3: Potfile lookup".into()),
+            cascade_plan: vec![
+                "Stage 1: Potfile recovery".into(),
+                "Stage 2: Wordlist".into(),
+            ],
+            cached_report_text: Some((1, "Total Hashes: 1\nCracked: 1".into())),
+            ..Default::default()
+        };
+        st.jobs.push(Job {
+            id: 0,
+            algo_name: "MD5".into(),
+            hashcat_mode: Some("0".into()),
+            jtr_format: Some("raw-md5".into()),
+            hash_file_path: "/tmp/test.hashes".into(),
+            total_hashes: 1,
+            status: "Cracking".into(),
+            speed: "1.0 MH/s".into(),
+            eta: "00:00:10".into(),
+            eta_seconds: 10,
+            cracked: 1,
+            engine_used: "Jumbo John".into(),
+        });
+        st.active_job_idx = Some(0);
+        st.insert_recovered(ExportRecord {
+            hash: "5f4dcc3b5aa765d61d8327deb882cf99".into(),
+            plaintext: "password".into(),
+            algo: "MD5".into(),
+            timestamp: "2026-01-01 00:00:00".into(),
+            accounts: vec!["CORP\\alice".into()],
+        });
+
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        for tab in 0..=4 {
+            st.active_tab = tab;
+            st.show_help = tab == 0;
+            st.search_query = if tab == 2 { "pass".into() } else { String::new() };
+            terminal
+                .draw(|f| draw_main_ui(f, &st, &Some("demo".into())))
+                .expect("TUI draw should never panic");
+        }
+    }
 }

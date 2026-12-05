@@ -1,4 +1,5 @@
 /// Marshald client — registers crack-ng with the Marshald agent marketplace.
+use crate::fs_util::{ensure_private_dir, expand_tilde, write_private_file_atomic};
 use anyhow::{Context, Result};
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use rand::rngs::OsRng;
@@ -51,20 +52,19 @@ pub struct MarshaldClient {
 impl MarshaldClient {
     pub fn new(base_url: &str, data_dir: &str) -> Self {
         Self {
-            base_url: base_url.to_string(),
-            data_dir: PathBuf::from(data_dir),
+            base_url: base_url.trim_end_matches('/').to_string(),
+            data_dir: expand_tilde(data_dir),
         }
     }
 
-    pub async fn register(&self) -> Result<()> {
+    pub async fn register(&self) -> Result<bool> {
         if self.is_registered().await? {
-            println!("[*] marshald: crack-ng already registered");
-            return Ok(());
+            return Ok(false);
         }
 
         let kp = self.load_or_create_keypair()?;
         let endpoint = std::env::var("CRACK_NG_PUBLIC_URL")
-            .unwrap_or_else(|_| "http://localhost:8443".to_string());
+            .unwrap_or_else(|_| "stdio://crack-ng --mcp-server".to_string());
         let owner = "system";
         let name = "crack-ng";
         let msg = format!("{}|{}|{}", name, endpoint, owner);
@@ -87,7 +87,7 @@ impl MarshaldClient {
             ],
             skills: vec!["password-cracking".to_string(), "hashcat".to_string(), "john".to_string(), "cascade".to_string()],
             endpoint,
-            protocols: vec!["rest".to_string()],
+            protocols: vec!["mcp-stdio".to_string()],
             owner: owner.to_string(),
             input_modes: vec!["application/json".to_string(), "text/plain".to_string()],
             output_modes: vec!["application/json".to_string()],
@@ -109,12 +109,10 @@ impl MarshaldClient {
             .await?;
 
         if resp.status() == 201 {
-            println!("[*] marshald: crack-ng registered");
+            Ok(true)
         } else {
-            eprintln!("[!] marshald registration: unexpected status {}", resp.status());
+            anyhow::bail!("marshald registration: unexpected status {}", resp.status())
         }
-
-        Ok(())
     }
 
     async fn is_registered(&self) -> Result<bool> {
@@ -133,7 +131,7 @@ impl MarshaldClient {
     }
 
     fn load_or_create_keypair(&self) -> Result<KeyPair> {
-        fs::create_dir_all(&self.data_dir)?;
+        ensure_private_dir(&self.data_dir)?;
         let key_path = self.data_dir.join("marshald_key.json");
 
         if key_path.exists() {
@@ -157,8 +155,32 @@ impl MarshaldClient {
         };
 
         let kp_json = serde_json::to_string_pretty(&kp)?;
-        fs::write(&key_path, &kp_json)?;
+        write_private_file_atomic(&key_path, kp_json.as_bytes())?;
 
         Ok(kp)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_keypair_created_with_0600_permissions() {
+        let dir = TempDir::new().unwrap();
+        let client = MarshaldClient::new("https://marshald.internal", dir.path().to_str().unwrap());
+        let kp1 = client.load_or_create_keypair().unwrap();
+        let kp2 = client.load_or_create_keypair().unwrap();
+        assert_eq!(kp1.public_key, kp2.public_key);
+        assert_eq!(kp1.private_key, kp2.private_key);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let key_path = dir.path().join("marshald_key.json");
+            let mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 }

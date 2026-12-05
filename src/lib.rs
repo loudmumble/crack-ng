@@ -1,4 +1,5 @@
 pub mod state;
+pub mod fs_util;
 pub mod session;
 pub mod engine;
 pub mod export;
@@ -10,5 +11,7 @@ pub mod cascade;
 pub mod mask;
 pub mod report;
 pub mod mcp;
+#[cfg(feature = "fleet")]
 pub mod marshald;
+#[cfg(feature = "fleet")]
 pub mod darkwarden;

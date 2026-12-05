@@ -12,17 +12,17 @@ crack-ng is an intelligent hash-cracking orchestrator that provides a unified in
 ## Core Modules
 
 ### 1. Engine Orchestrator (`engine.rs`)
-- **Process Management**: Asynchronous execution of sub-processes with real-time status parsing.
-- **Hardware Tuning**: Detects VRAM and compute units to set optimal workload profiles (`-w`, `-O`).
-- **Engine Selection**: Prioritizes Hashcat for GPU-supported hashes and JtR for complex/CPU-only formats.
+- **Process Management**: Asynchronous execution of sub-processes with real-time status parsing (Hashcat `--status-json` and JtR `--progress-every=5`), per-stage runtime caps (`--stage-timeout`), and native engine checkpointing (`--session` / `--restore`).
+- **Hardware Tuning**: Detects VRAM and GPU devices across NVIDIA (`nvidia-smi`), AMD ROCm/HIP, OpenCL, and Apple Metal (`hashcat -I`) to set optimal workload profiles (`-w`, `-O`).
+- **Engine Selection**: Prioritizes Hashcat for GPU-supported hashes and JtR for complex/CPU-only formats (including `--mask=` support in cascade mode).
 
 ### 2. Detection & State (`state.rs`)
-- **Signature Engine**: Uses regex-based patterns to identify 62 distinct hash formats.
-- **Job Queue**: Breaks down multi-hash files into optimized jobs grouped by algorithm.
+- **Signature Engine**: Uses regex-based patterns to identify 63 distinct hash formats, with `-m` override for ambiguous generic hex and unknown hashes.
+- **Job Queue & Account Correlation**: Breaks down multi-hash files into optimized jobs grouped by algorithm and retains `hash -> accounts` mappings from structured formats for reporting and export.
 
 ### 3. Cascade Attack (`cascade.rs` & `mask.rs`)
 - **Stage Progression**: Orchestrates the multi-stage attack from potfile lookup to incremental brute-force.
-- **Dynamic Masking**: Analyzes cracked passwords to find common character patterns and injects them back into the attack.
+- **Adaptive Feedback**: Extracts cracked base words + account/domain tokens to inject targeted wordlist+rules stages alongside dynamic character-class masks.
 
 ### 4. Terminal Interface (`tui.rs`)
 - Built with **ratatui**.

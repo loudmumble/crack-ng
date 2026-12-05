@@ -4,7 +4,7 @@
 When I say 'verify' or 'run a loop', systematically: 1) Build the project first, 2) Test each feature end-to-end, 3) Only claim 'done' after actual verification with evidence. NEVER claim something works without running it.
 
 ## Environment
-- Primary language: Go. Ensure `go` is on PATH before starting work.
+- Primary language: Rust. Ensure `cargo` and `rustc` are on PATH before starting work.
 - Always check for existing tokens/credentials in environment variables before asking the user.
 - Build ALL targets in Makefile, not a subset.
 

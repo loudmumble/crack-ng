@@ -38,32 +38,47 @@ pub fn build_default_cascade(
         });
     }
 
-    // Stage 2: Best auto-discovered wordlist + fast rules (best64.rule)
+    // Pick best available fast rule and deep rule across all discovered rule files
+    let pick_rule = |preferred: &[&str]| -> Option<PathBuf> {
+        for wanted in preferred {
+            if let Some(r) = rules
+                .iter()
+                .find(|r| r.file_name().map(|f| f == *wanted).unwrap_or(false))
+            {
+                return Some(r.clone());
+            }
+        }
+        None
+    };
+
+    let fast_rule = pick_rule(&["best64.rule", "toggles1.rule", "d3ad0ne.rule"]);
+    let deep_rule = pick_rule(&[
+        "dive.rule",
+        "OneRuleToRuleThemAll.rule",
+        "rockyou-30000.rule",
+    ])
+    .filter(|r| fast_rule.as_ref() != Some(r));
+
+    // Stage 2: Best auto-discovered wordlist + fast rules
     if let Some(wl) = wordlists.first() {
         // Skip if the user wordlist is the same file (avoid duplicate stage)
         let dominated = user_wordlist.is_some_and(|uw| {
             uw.canonicalize().ok() == wl.path.canonicalize().ok()
         });
-        let fast_rule = rules
-            .iter()
-            .find(|r| r.file_name().map(|f| f == "best64.rule").unwrap_or(false));
         if !dominated || fast_rule.is_some() {
             stages.push(CascadeStage::WordlistAttack {
                 wordlist: wl.path.clone(),
-                rules: fast_rule.cloned(),
+                rules: fast_rule.clone(),
             });
         }
     }
 
-    // Stage 3: Best auto-discovered wordlist + deep rules (dive.rule)
+    // Stage 3: Best auto-discovered wordlist + deep rules
     if let Some(wl) = wordlists.first() {
-        let deep_rule = rules
-            .iter()
-            .find(|r| r.file_name().map(|f| f == "dive.rule").unwrap_or(false));
-        if deep_rule.is_some() {
+        if let Some(dr) = deep_rule {
             stages.push(CascadeStage::WordlistAttack {
                 wordlist: wl.path.clone(),
-                rules: deep_rule.cloned(),
+                rules: Some(dr),
             });
         }
     }
@@ -122,4 +137,53 @@ pub fn inject_dynamic_masks(config: &mut CascadeConfig, masks: Vec<String>, afte
     config
         .stages
         .insert(insert_pos, CascadeStage::MaskAttack { masks });
+}
+
+/// Insert a targeted adaptive wordlist+rules stage immediately after `after_stage_idx`
+/// (ahead of slower mask and incremental brute-force stages).
+pub fn inject_targeted_wordlist(
+    config: &mut CascadeConfig,
+    wordlist: PathBuf,
+    rules: Option<PathBuf>,
+    after_stage_idx: usize,
+) {
+    let insert_pos = (after_stage_idx + 1).min(config.stages.len());
+    config
+        .stages
+        .insert(insert_pos, CascadeStage::WordlistAttack { wordlist, rules });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cascade_falls_back_to_other_rules_and_injects_targeted_wordlist() {
+        let wls = vec![WordlistInfo {
+            path: PathBuf::from("/tmp/wl.txt"),
+            name: "wl.txt".into(),
+            size_bytes: 50_000,
+            line_count: None,
+            compressed: false,
+        }];
+        let rules = vec![
+            PathBuf::from("/usr/share/hashcat/rules/toggles1.rule"),
+            PathBuf::from("/usr/share/hashcat/rules/OneRuleToRuleThemAll.rule"),
+        ];
+        let mut cfg = build_default_cascade(None, &wls, &rules);
+        // Expect Potfile, wl+toggles1, wl+OneRule, Masks, Brute = 5 stages
+        assert_eq!(cfg.stages.len(), 5);
+
+        inject_targeted_wordlist(
+            &mut cfg,
+            PathBuf::from("/tmp/adaptive.txt"),
+            Some(PathBuf::from("/usr/share/hashcat/rules/toggles1.rule")),
+            1,
+        );
+        assert_eq!(cfg.stages.len(), 6);
+        assert!(matches!(
+            &cfg.stages[2],
+            CascadeStage::WordlistAttack { wordlist, .. } if wordlist == &PathBuf::from("/tmp/adaptive.txt")
+        ));
+    }
 }

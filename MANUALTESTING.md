@@ -55,5 +55,5 @@ echo -e "admin\nroot\npassword\n123456" > words.txt
 
 ```bash
 # Verify GPU detection and workload auto-tuning
-./target/release/crack-ng --identify test.hash --verbose
+./target/release/crack-ng --identify test.hash
 ```

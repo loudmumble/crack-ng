@@ -5,10 +5,12 @@
 //! coupling is introduced.
 
 use serde_json::{json, Value};
-use std::io::{BufRead, Write};
-use std::process::Command;
+use std::io::{BufRead, Read, Write};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const DEFAULT_TOOL_TIMEOUT_SECS: u64 = 300;
 
 /// Tool schema definitions exposed to agents.
 fn tools() -> Value {
@@ -42,30 +44,97 @@ fn tools() -> Value {
     ])
 }
 
-/// Execute a crack-ng operation by re-invoking this binary; returns its stdout.
+/// Execute a crack-ng operation by re-invoking this binary with a bounded timeout; returns stdout.
 fn call_tool(name: &str, args: &Value) -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut cmd = Command::new(exe);
     match name {
         "crackng_identify" => {
-            let input = args.get("input").and_then(Value::as_str).ok_or("input is required")?;
-            cmd.args(["--identify", input, "--no-tui"]);
+            let input = args
+                .get("input")
+                .and_then(Value::as_str)
+                .ok_or("input is required")?;
+            // Use `--hashes=<val>` so values starting with '-' cannot be parsed as flags.
+            cmd.args(["--identify", "--no-tui", &format!("--hashes={}", input)]);
         }
         "crackng_list_modes" => {
             cmd.arg("--list-modes");
         }
         "crackng_crack" => {
-            let hashes = args.get("hashes").and_then(Value::as_str).ok_or("hashes is required")?;
-            let wordlist = args.get("wordlist").and_then(Value::as_str).ok_or("wordlist is required")?;
-            cmd.args(["-H", hashes, "-w", wordlist, "--no-tui"]);
+            let hashes = args
+                .get("hashes")
+                .and_then(Value::as_str)
+                .ok_or("hashes is required")?;
+            let wordlist = args
+                .get("wordlist")
+                .and_then(Value::as_str)
+                .ok_or("wordlist is required")?;
+            cmd.args([
+                &format!("--hashes={}", hashes),
+                &format!("--wordlist={}", wordlist),
+                "--no-tui",
+            ]);
         }
         other => return Err(format!("unknown tool: {other}")),
     }
-    let out = cmd.output().map_err(|e| e.to_string())?;
-    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-    if !out.status.success() && stdout.is_empty() {
-        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-        return Err(if stderr.is_empty() { format!("{name} failed") } else { stderr });
+
+    let timeout_secs = args
+        .get("timeout_secs")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            std::env::var("CRACK_NG_MCP_TIMEOUT_SECS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+        })
+        .unwrap_or(DEFAULT_TOOL_TIMEOUT_SECS);
+    let timeout = Duration::from_secs(timeout_secs.max(1));
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout_pipe.take() {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr_pipe.take() {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait().map_err(|e| e.to_string())? {
+            Some(status) => break status,
+            None if start.elapsed() >= timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{name} timed out after {}s", timeout.as_secs()));
+            }
+            None => std::thread::sleep(Duration::from_millis(25)),
+        }
+    };
+
+    let stdout_bytes = out_thread.join().unwrap_or_default();
+    let stderr_bytes = err_thread.join().unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
+    if !status.success() && stdout.is_empty() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
+        return Err(if stderr.is_empty() {
+            format!("{name} failed")
+        } else {
+            stderr
+        });
     }
     Ok(stdout)
 }
@@ -78,9 +147,13 @@ fn error(id: Value, code: i64, message: &str) -> Value {
 }
 
 /// Dispatch a single decoded request to its response (split out for testability).
-pub fn dispatch(req: &Value) -> Value {
-    let id = req.get("id").cloned().unwrap_or(Value::Null);
-    match req.get("method").and_then(Value::as_str).unwrap_or("") {
+/// Returns `None` for JSON-RPC 2.0 notifications (requests with no `id` field).
+pub fn dispatch(req: &Value) -> Option<Value> {
+    let id = match req.get("id") {
+        Some(id) => id.clone(),
+        None => return None, // JSON-RPC 2.0 notification: MUST NOT send a response
+    };
+    let resp = match req.get("method").and_then(Value::as_str).unwrap_or("") {
         "initialize" => result(id, json!({
             "protocolVersion": "2024-11-05",
             "serverInfo": { "name": "crack-ng", "version": VERSION },
@@ -91,7 +164,7 @@ pub fn dispatch(req: &Value) -> Value {
             let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             if name.is_empty() {
-                return error(id, -32602, "tool name is required");
+                return Some(error(id, -32602, "tool name is required"));
             }
             let empty = json!({});
             let args = params.get("arguments").unwrap_or(&empty);
@@ -103,7 +176,8 @@ pub fn dispatch(req: &Value) -> Value {
         "resources/list" => result(id, json!({ "resources": [] })),
         "resources/read" => error(id, -32601, "no static resources; use tools/call"),
         other => error(id, -32601, &format!("method not found: {other}")),
-    }
+    };
+    Some(resp)
 }
 
 /// Run the stdio JSON-RPC loop until stdin is exhausted.
@@ -116,12 +190,14 @@ pub fn run() -> anyhow::Result<()> {
         if line.is_empty() {
             continue;
         }
-        let resp = match serde_json::from_str::<Value>(line) {
+        let resp_opt = match serde_json::from_str::<Value>(line) {
             Ok(req) => dispatch(&req),
-            Err(e) => json!({ "jsonrpc": "2.0", "id": Value::Null, "error": { "code": -32700, "message": format!("parse error: {e}") } }),
+            Err(e) => Some(json!({ "jsonrpc": "2.0", "id": Value::Null, "error": { "code": -32700, "message": format!("parse error: {e}") } })),
         };
-        writeln!(stdout, "{resp}")?;
-        stdout.flush()?;
+        if let Some(resp) = resp_opt {
+            writeln!(stdout, "{resp}")?;
+            stdout.flush()?;
+        }
     }
     Ok(())
 }
@@ -132,17 +208,23 @@ mod tests {
 
     #[test]
     fn initialize_and_tools_list() {
-        let init = dispatch(&json!({"jsonrpc":"2.0","id":1,"method":"initialize"}));
+        let init = dispatch(&json!({"jsonrpc":"2.0","id":1,"method":"initialize"})).unwrap();
         assert_eq!(init["result"]["serverInfo"]["name"], "crack-ng");
-        let list = dispatch(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
+        let list = dispatch(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
         assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 3);
     }
 
     #[test]
+    fn notifications_produce_no_response() {
+        let resp = dispatch(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+        assert!(resp.is_none());
+    }
+
+    #[test]
     fn unknown_method_and_tool_errors() {
-        let m = dispatch(&json!({"jsonrpc":"2.0","id":3,"method":"nope"}));
+        let m = dispatch(&json!({"jsonrpc":"2.0","id":3,"method":"nope"})).unwrap();
         assert_eq!(m["error"]["code"], -32601);
-        let t = dispatch(&json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{}}));
+        let t = dispatch(&json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{}})).unwrap();
         assert_eq!(t["error"]["code"], -32602);
     }
 }

@@ -1,6 +1,6 @@
 # crack-ng
 
-Intelligent hash-cracking orchestrator that wraps Hashcat and John the Ripper into a single workflow. Automatically identifies 62 hash types from input files, detects GPU hardware to apply optimal cracking parameters, dispatches jobs to the best available engine, and presents real-time progress through a terminal UI built with ratatui.
+Intelligent hash-cracking orchestrator that wraps Hashcat and John the Ripper into a single workflow. Automatically identifies 63 hash types from input files, detects GPU hardware to apply optimal cracking parameters, dispatches jobs to the best available engine, and presents real-time progress through a terminal UI built with ratatui.
 
 ## Prerequisites
 
@@ -60,7 +60,7 @@ Both styles can be mixed: `crack-ng -H hashes.txt rockyou.txt` or `crack-ng hash
 crack-ng --list-modes
 ```
 
-Prints all 62 auto-identified hash types with their hashcat mode numbers and JtR format names, plus common mode overrides for ambiguous hashes.
+Prints all 63 auto-identified hash types with their hashcat mode numbers and JtR format names, plus common mode overrides for ambiguous hashes.
 
 ### Identify hash types (no cracking)
 
@@ -114,17 +114,20 @@ Runs without the terminal UI. Progress and results are printed to stdout.
 
 ```bash
 crack-ng hashes.txt --cascade
+
+# Cap each stage to 5 minutes for unattended / batch runs
+crack-ng hashes.txt --cascade --stage-timeout 300 --no-tui
 ```
 
 Automatically discovers wordlists and rule files on the system, then runs a multi-stage attack:
 
 1. Potfile lookup (instant wins from prior cracks)
-2. Best wordlist + fast rules (best64.rule)
-3. Best wordlist + deep rules (dive.rule)
-4. Common password masks (e.g. `?u?l?l?l?l?l?d?d`)
+2. Best wordlist + fast rules (`best64.rule`, `toggles1.rule`, `d3ad0ne.rule`)
+3. Best wordlist + deep rules (`dive.rule`, `OneRuleToRuleThemAll.rule`, `rockyou-30000.rule`)
+4. Common password masks (e.g. `?u?l?l?l?l?l?d?d`) — supported on both Hashcat (GPU) and John the Ripper (CPU)
 5. Incremental brute force (1-8 chars)
 
-Adaptive: after each stage, cracked passwords are analyzed to generate dynamic mask patterns that are injected into subsequent stages.
+Adaptive: after each stage, cracked passwords and parsed account/domain tokens are analyzed to inject both a **targeted base-word wordlist + rules** stage and **dynamic mask patterns** into subsequent stages.
 
 ### Session management
 
@@ -139,7 +142,7 @@ crack-ng --resume myrun -w wordlist.txt
 crack-ng --resume myrun --cascade
 ```
 
-Sessions are stored in `~/.crack-ng/sessions/<name>/` and include copies of the hash files so they survive reboots and /tmp cleanup. Cascade sessions track the last completed stage index, so resuming skips stages that already ran.
+Sessions are stored in `~/.crack-ng/sessions/<name>/` (with `0700` directory and `0600` file permissions) and include copies of the hash files plus native Hashcat/JtR checkpoints (`checkpoints/`) for mid-attack resumption. Cascade sessions also track the last completed stage index so resuming skips stages that already ran.
 
 ### Database viewer
 
@@ -177,11 +180,11 @@ crack-ng --no-tui --export all_results.csv
 crack-ng hashes.txt wordlist.txt --report audit.html
 ```
 
-Generates a styled HTML report with algorithm breakdown, password length distribution, top base words, mask frequency analysis, and password policy compliance stats.
+Generates a styled HTML report (`0600` permissions) with algorithm breakdown, password length distribution, top base words, mask frequency analysis, password policy compliance stats, and password reuse analysis across correlated accounts.
 
 ## Hardware Auto-Optimization
 
-crack-ng automatically detects your GPU via `nvidia-smi` and applies optimal Hashcat parameters:
+crack-ng automatically detects your GPU via `nvidia-smi` (NVIDIA CUDA) with a `hashcat -I` fallback for AMD ROCm/HIP, OpenCL GPUs, and Apple Silicon (Metal), then applies optimal Hashcat parameters:
 
 | GPU VRAM | Workload Profile (`-w`) | Optimized Kernels (`-O`) |
 |----------|------------------------|--------------------------|
@@ -199,7 +202,7 @@ Override via passthrough arguments (hashcat uses last-wins for duplicate flags):
 crack-ng hashes.txt wordlist.txt -- -w 2    # Override to lower workload
 ```
 
-## Supported Hash Types (62)
+## Supported Hash Types (63)
 
 ### Prefixed / Structured (unambiguous identification)
 
@@ -216,6 +219,7 @@ crack-ng hashes.txt wordlist.txt -- -w 2    # Override to lower workload
 | phpass / WordPress / Joomla ($P$/$H$) | 400 | phpass |
 | Apache APR1 ($apr1$) | 1600 | md5apr1 |
 | Django PBKDF2-SHA256 | 10000 | PBKDF2-HMAC-SHA256 |
+| PBKDF2-SHA256 (Passlib) | -- | PBKDF2-HMAC-SHA256 |
 | EPiServer | 141 | -- |
 | Cisco IOS Type 5 / MD5 Crypt ($1$) | 500 | md5crypt |
 | Cisco Type 8 PBKDF2-SHA256 ($8$) | 9200 | cisco8 |
@@ -226,8 +230,8 @@ crack-ng hashes.txt wordlist.txt -- -w 2    # Override to lower workload
 | Domain Cached Credentials 2 ($DCC2$) | 2100 | mscach2 |
 | LDAP SSHA512 | 1711 | ssha512 |
 | LDAP SSHA256 | 1411 | ssha256 |
-| LDAP SHA512 | 1700 | raw-sha512 |
-| LDAP SHA256 | 1400 | raw-sha256 |
+| LDAP SHA512 | -- | -- |
+| LDAP SHA256 | -- | -- |
 | LDAP SSHA | 111 | nsldaps |
 | LDAP SHA | 101 | nsldap |
 | GRUB PBKDF2-SHA512 | 7200 | -- |
@@ -323,15 +327,31 @@ crack-ng hashes.txt wordlist.txt --force-gpu
 crack-ng hashes.txt wordlist.txt --force-cpu
 ```
 
-### Universal fallback mode
+### Mode override (`-m` / `--mode`)
 
-For hashes that crack-ng cannot auto-identify:
+For ambiguous fixed-length hex hashes (e.g. 32-char NTLM vs MD5) or unidentified hashes:
 
 ```bash
 crack-ng hashes.txt wordlist.txt -m 1000
 ```
 
-This applies Hashcat mode 1000 (NTLM) to any "Unknown" hashes in the file.
+This applies Hashcat mode 1000 (NTLM) and the corresponding JtR format (`nt`) to ambiguous generic hex hashes and unknown hashes while preserving unambiguous prefixed hashes (e.g. bcrypt, sha512crypt) in mixed files.
+
+### MCP server mode (AI agent integration)
+
+```bash
+crack-ng --mcp-server
+```
+
+Runs a JSON-RPC 2.0 Model Context Protocol (MCP) server over stdio exposing `crackng_identify`, `crackng_list_modes`, and `crackng_crack`.
+
+### Optional fleet integration
+
+Darkwarden identity enrollment and Marshald registration are gated behind the optional `fleet` Cargo feature:
+
+```bash
+cargo build --release --features fleet
+```
 
 ### Input format hints
 
@@ -379,7 +399,9 @@ crack-ng is a single-binary Rust application split across focused modules:
 - **`wordlist.rs`** -- System wordlist and rule file discovery
 - **`mask.rs`** -- Cracked password analysis for dynamic mask generation (ASCII-only)
 - **`report.rs`** -- HTML/text post-crack report generation with XSS-safe escaping
-- **`export.rs`** -- CSV/JSON export with restrictive file permissions (0600)
+- **`export.rs`** -- Atomic CSV/JSON export with `0600` creation permissions and CSV formula neutralization (JSON export preserves exact unmodified plaintexts)
+- **`fs_util.rs`** -- Tilde expansion, `0700` private directories, atomic `0600` file writes, and cross-platform process termination
+- **`mcp.rs`** -- JSON-RPC 2.0 stdio MCP server for AI agent integration
 
 ## Uninstallation
 

@@ -37,39 +37,56 @@ use crack_ng::report;
 async fn main() -> Result<()> {
     let mut args = Args::parse();
 
-    // Fleet conformance: enroll with darkwarden and register with marshald
+    // Configure process-wide data directory with proper tilde expansion
+    let expanded_data_dir = crack_ng::fs_util::expand_tilde(&args.data_dir);
+    crack_ng::fs_util::set_data_dir(expanded_data_dir.clone());
+
+    // Agentic surface: run the stdio MCP server and exit before the cracking flow.
+    // Must happen BEFORE any fleet background tasks so stdout stays pure JSON-RPC 2.0.
+    if args.mcp_server {
+        return crack_ng::mcp::run();
+    }
+
+    // Fleet conformance (opt-in feature): enroll with darkwarden and register with marshald
+    #[cfg(feature = "fleet")]
     {
-        let data_dir = args.data_dir.clone();
+        let data_dir = expanded_data_dir.to_string_lossy().to_string();
         let dw_url = args.dw_url.clone();
         let dw_token = args.dw_token.clone();
         let dw_ca = args.dw_ca.clone();
         let marshald_url = args.marshald_url.clone();
+        let quiet_stdout = !args.no_tui;
 
-        tokio::spawn(async move {
-            // Darkwarden enrollment
-            if let Some(ref url) = dw_url {
-                let trust_ca: Option<Vec<u8>> = dw_ca.as_ref().map(|s: &String| s.as_bytes().to_vec());
-                let dw = crack_ng::darkwarden::DarkwardenClient::new(url, &data_dir, dw_token, trust_ca);
-                if let Ok(Some(svid)) = dw.enroll().await {
-                    println!("[*] darkwarden: enrolled as {}", svid.name);
-                    dw.start_auto_renewal();
+        if dw_url.is_some() || marshald_url.is_some() {
+            tokio::spawn(async move {
+                // Darkwarden enrollment
+                if let Some(ref url) = dw_url {
+                    let trust_ca: Option<Vec<u8>> = dw_ca.as_ref().map(|s: &String| s.as_bytes().to_vec());
+                    let dw = crack_ng::darkwarden::DarkwardenClient::new(url, &data_dir, dw_token, trust_ca);
+                    if let Ok(Some(svid)) = dw.enroll().await {
+                        if !quiet_stdout {
+                            eprintln!("[*] darkwarden: enrolled as {}", svid.name);
+                        }
+                        dw.start_auto_renewal();
+                    }
                 }
-            }
 
-            // Marshald registration
-            if let Some(ref url) = marshald_url {
-                let mc = crack_ng::marshald::MarshaldClient::new(url, &data_dir);
-                if let Err(e) = mc.register().await {
-                    eprintln!("[!] marshald registration failed: {}", e);
+                // Marshald registration
+                if let Some(ref url) = marshald_url {
+                    let mc = crack_ng::marshald::MarshaldClient::new(url, &data_dir);
+                    match mc.register().await {
+                        Ok(true) if !quiet_stdout => eprintln!("[*] marshald: crack-ng registered"),
+                        Ok(false) if !quiet_stdout => eprintln!("[*] marshald: crack-ng already registered"),
+                        Err(e) if !quiet_stdout => eprintln!("[!] marshald registration failed: {}", e),
+                        _ => {}
+                    }
                 }
-            }
-        });
+            });
+        }
     }
 
-    // Agentic surface: run the stdio MCP server and exit before the cracking flow.
-    if args.mcp_server {
-        return crack_ng::mcp::run();
-    }
+    // Track temporary hash files created during this run so they are deleted on exit
+    let mut _temp_files: Vec<tempfile::TempPath> = Vec::new();
 
     // Merge positional arguments into flag fields.
     // Positionals fill hashes first, then wordlist, only if the corresponding flag wasn't used.
@@ -92,8 +109,9 @@ async fn main() -> Result<()> {
         if !hash_path.exists() && looks_like_hash(&path_str) {
             let mut tmp = NamedTempFile::new()?;
             writeln!(tmp, "{}", path_str)?;
-            let kept = tmp.into_temp_path().keep()?;
-            args.hashes = Some(kept.to_path_buf());
+            let temp_path = tmp.into_temp_path();
+            args.hashes = Some(temp_path.to_path_buf());
+            _temp_files.push(temp_path);
         }
     }
 
@@ -203,22 +221,43 @@ async fn main() -> Result<()> {
             }
         }
 
-        let mut counts: HashMap<&str, (usize, Option<&str>, Option<&str>)> = HashMap::new();
-        let mut forced_count: HashMap<&str, usize> = HashMap::new();
+        let mut counts: HashMap<String, (usize, Option<String>, Option<String>)> = HashMap::new();
         let mut unknown_count = 0usize;
 
         for (i, h) in hash_lines.iter().enumerate() {
             // Check forced algo from parsed format first
             if let Some(ph) = parsed_hashes.get(i) {
                 if let Some((algo_name, hc_mode, jtr_fmt)) = ph.forced_algo {
-                    let entry = counts.entry(algo_name).or_insert((0, Some(hc_mode), Some(jtr_fmt)));
+                    let entry = counts
+                        .entry(algo_name.to_string())
+                        .or_insert((0, Some(hc_mode.to_string()), Some(jtr_fmt.to_string())));
                     entry.0 += 1;
-                    *forced_count.entry(algo_name).or_insert(0) += 1;
                     continue;
                 }
             }
             if let Some(sig) = SIGNATURES.iter().find(|s| s.regex.is_match(h)) {
-                let entry = counts.entry(sig.name).or_insert((0, sig.hashcat_mode, sig.jtr_format));
+                // If user passed -m <mode>, override ambiguous generic hex hashes
+                if let Some(ref m) = args.mode {
+                    if crack_ng::state::is_ambiguous_hex_algo(sig.name) {
+                        let (override_name, override_jtr) = crack_ng::state::resolve_mode_override(m);
+                        let entry = counts
+                            .entry(override_name)
+                            .or_insert((0, Some(m.clone()), override_jtr));
+                        entry.0 += 1;
+                        continue;
+                    }
+                }
+                let entry = counts.entry(sig.name.to_string()).or_insert((
+                    0,
+                    sig.hashcat_mode.map(|s| s.to_string()),
+                    sig.jtr_format.map(|s| s.to_string()),
+                ));
+                entry.0 += 1;
+            } else if let Some(ref m) = args.mode {
+                let (override_name, override_jtr) = crack_ng::state::resolve_mode_override(m);
+                let entry = counts
+                    .entry(override_name)
+                    .or_insert((0, Some(m.clone()), override_jtr));
                 entry.0 += 1;
             } else {
                 unknown_count += 1;
@@ -227,10 +266,10 @@ async fn main() -> Result<()> {
 
         println!("\n[*] Hash type breakdown:");
         let mut sorted: Vec<_> = counts.iter().collect();
-        sorted.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+        sorted.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(b.0)));
         for (name, (count, hc_mode, jtr_fmt)) in &sorted {
-            let hc = hc_mode.map(|m| format!("hashcat -m {}", m)).unwrap_or_else(|| "no hashcat mode".to_string());
-            let jtr = jtr_fmt.map(|f| format!("john --format={}", f)).unwrap_or_else(|| "no JtR format".to_string());
+            let hc = hc_mode.as_ref().map(|m| format!("hashcat -m {}", m)).unwrap_or_else(|| "no hashcat mode".to_string());
+            let jtr = jtr_fmt.as_ref().map(|f| format!("john --format={}", f)).unwrap_or_else(|| "no JtR format".to_string());
             println!("  {:40} {:>5} hashes  ({} / {})", name, count, hc, jtr);
         }
         if unknown_count > 0 {
@@ -260,7 +299,7 @@ async fn main() -> Result<()> {
     let mut initial_state = CrackState {
         overall_status: "Initializing".to_string(),
         start_time: Some(Local::now().timestamp()),
-        log: VecDeque::from(vec!["[*] crack-ng v1.0.0 Started".to_string()]),
+        log: VecDeque::from(vec![format!("[*] crack-ng v{} Started", env!("CARGO_PKG_VERSION"))]),
         ..Default::default()
     };
 
@@ -270,12 +309,16 @@ async fn main() -> Result<()> {
         initial_state.push_log(format!("[*] Loaded {} entries from potfiles", potfile_entries.len()));
     }
 
-    if let Some(session_name) = &args.resume {
+    if let Some(session_name) = args.resume.clone() {
         println!("[*] Resuming session: {}", session_name);
-        initial_state = load_session(session_name)?;
+        initial_state = load_session(&session_name)?;
         initial_state.rebuild_recovered_set();
         initial_state.push_log(format!("[*] Successfully restored session '{}'", session_name));
         initial_state.overall_status = "Resumed Orchestrator".to_string();
+        // Ensure resumed progress is persisted back to the same session unless overridden
+        if args.session.is_none() {
+            args.session = Some(session_name);
+        }
     } else {
 
     if args.hashes.is_none() {
@@ -309,9 +352,14 @@ async fn main() -> Result<()> {
         for ph in &parsed_hashes {
             if let Some(user) = &ph.username {
                 let domain_str = ph.domain.as_deref().unwrap_or("");
-                if !domain_str.is_empty() {
-                    initial_state.push_log(format!("[*] {}\\{} -> {}", domain_str, user, &ph.hash[..ph.hash.len().min(16)]));
-                }
+                let acct = if !domain_str.is_empty() {
+                    let preview: String = ph.hash.chars().take(16).collect();
+                    initial_state.push_log(format!("[*] {}\\{} -> {}", domain_str, user, preview));
+                    format!("{}\\{}", domain_str, user)
+                } else {
+                    user.clone()
+                };
+                initial_state.register_account(&ph.hash, acct);
             }
             if let Some(hint) = ph.forced_algo {
                 forced_hints.insert(ph.hash.clone(), hint);
@@ -336,12 +384,13 @@ async fn main() -> Result<()> {
                 plaintext: ac.plaintext.clone(),
                 algo: "Potfile".to_string(),
                 timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                ..Default::default()
             });
         }
     }
 
         let mut categorized_hashes: HashMap<String, Vec<String>> = HashMap::new();
-        let mut forced_modes: HashMap<String, (String, String)> = HashMap::new();
+        let mut forced_modes: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
         let mut unknown_hashes: Vec<String> = Vec::new();
 
         for h in &remaining_hashes {
@@ -349,8 +398,17 @@ async fn main() -> Result<()> {
             if h.is_empty() { continue; }
             if let Some((algo_name, hc_mode, jtr_fmt)) = forced_hints.get(h) {
                 categorized_hashes.entry(algo_name.to_string()).or_default().push(h.to_string());
-                forced_modes.insert(algo_name.to_string(), (hc_mode.to_string(), jtr_fmt.to_string()));
+                forced_modes.insert(algo_name.to_string(), (Some(hc_mode.to_string()), Some(jtr_fmt.to_string())));
             } else if let Some(sig) = SIGNATURES.iter().find(|s| s.regex.is_match(h)) {
+                // If -m <mode> is provided, override ambiguous generic hex hashes (MD5/SHA1/SHA256/SHA384/SHA512)
+                if let Some(ref m) = args.mode {
+                    if crack_ng::state::is_ambiguous_hex_algo(sig.name) {
+                        let (override_name, override_jtr) = crack_ng::state::resolve_mode_override(m);
+                        categorized_hashes.entry(override_name.clone()).or_default().push(h.to_string());
+                        forced_modes.insert(override_name, (Some(m.clone()), override_jtr));
+                        continue;
+                    }
+                }
                 categorized_hashes.entry(sig.name.to_string()).or_default().push(h.to_string());
             } else {
                 unknown_hashes.push(h.to_string());
@@ -374,7 +432,7 @@ async fn main() -> Result<()> {
 
         for (algo, hashes) in sorted_algos {
             let (hc_mode, jtr_fmt) = if let Some((hc, jtr)) = forced_modes.get(&algo) {
-                (Some(hc.clone()), Some(jtr.clone()))
+                (hc.clone(), jtr.clone())
             } else if let Some(sig) = SIGNATURES.iter().find(|s| s.name == algo) {
                 (sig.hashcat_mode.map(|s| s.to_string()), sig.jtr_format.map(|s| s.to_string()))
             } else {
@@ -383,14 +441,16 @@ async fn main() -> Result<()> {
 
             let mut tmp = NamedTempFile::new()?;
             for h in &hashes { writeln!(tmp, "{}", h)?; }
-            let path = tmp.into_temp_path().keep()?;
+            let temp_path = tmp.into_temp_path();
+            let path_str = temp_path.to_string_lossy().to_string();
+            _temp_files.push(temp_path);
 
             initial_state.jobs.push(Job {
                 id: job_counter,
                 algo_name: algo.clone(),
                 hashcat_mode: hc_mode,
                 jtr_format: jtr_fmt,
-                hash_file_path: path.to_string_lossy().to_string(),
+                hash_file_path: path_str,
                 total_hashes: hashes.len(),
                 status: "Pending".to_string(),
                 speed: "-".to_string(),
@@ -414,18 +474,17 @@ async fn main() -> Result<()> {
         if !unknown_hashes.is_empty() {
             let mut tmp = NamedTempFile::new()?;
             for h in &unknown_hashes { writeln!(tmp, "{}", h)?; }
-            let path = tmp.into_temp_path().keep()?;
+            let temp_path = tmp.into_temp_path();
+            let path_str = temp_path.to_string_lossy().to_string();
+            _temp_files.push(temp_path);
 
             let mut hc_mode = None;
             let mut jt_fmt = None;
 
             if let Some(m) = &args.mode {
                 hc_mode = Some(m.clone());
-                // Look up the JtR format from SIGNATURES by hashcat mode number.
-                // JtR format names differ from hashcat mode numbers.
-                jt_fmt = SIGNATURES.iter()
-                    .find(|s| s.hashcat_mode == Some(m.as_str()))
-                    .and_then(|s| s.jtr_format.map(|f| f.to_string()));
+                let (_, resolved_jtr) = crack_ng::state::resolve_mode_override(m);
+                jt_fmt = resolved_jtr;
             }
 
             initial_state.jobs.push(Job {
@@ -433,7 +492,7 @@ async fn main() -> Result<()> {
                 algo_name: match &args.mode { Some(m) => format!("Fallback Mode: {}", m), None => "Unknown (Skipped)".to_string() },
                 hashcat_mode: hc_mode,
                 jtr_format: jt_fmt,
-                hash_file_path: path.to_string_lossy().to_string(),
+                hash_file_path: path_str,
                 total_hashes: unknown_hashes.len(),
                 status: if args.mode.is_some() { "Pending".to_string() } else { "Skipped".to_string() },
                 speed: "-".to_string(),
@@ -475,26 +534,36 @@ async fn main() -> Result<()> {
             // Remove still-compressed entries (failed decompression)
             wls.retain(|w| !w.compressed);
         }
-        let config = cascade::build_default_cascade(args.wordlist.as_ref(), &wls, &rules);
-        // Build structured cascade plan for the Strategy tab
-        initial_state.cascade_plan = config.stages.iter().enumerate().map(|(i, stage)| {
-            let label = match stage {
-                cascade::CascadeStage::PotfileCheck => "Potfile recovery (hashcat --show / john --show)".to_string(),
-                cascade::CascadeStage::WordlistAttack { wordlist, rules } => {
-                    let wl_name = wordlist.file_name().unwrap_or_default().to_string_lossy();
-                    let wl_size = wordlist.metadata().map(|m| format_size(m.len())).unwrap_or_else(|_| "?".into());
-                    match rules {
-                        Some(r) => format!("Wordlist: {} ({}) + Rules: {}", wl_name, wl_size, r.file_name().unwrap_or_default().to_string_lossy()),
-                        None => format!("Wordlist: {} ({})", wl_name, wl_size),
+        // Decompress user-supplied wordlist if compressed before passing to cascade stages
+        let resolved_user_wl = args.wordlist.as_ref().map(|w| {
+            if wordlist::is_compressed(w) {
+                wordlist::decompress_path(w).unwrap_or_else(|| w.clone())
+            } else {
+                w.clone()
+            }
+        });
+        let config = cascade::build_default_cascade(resolved_user_wl.as_ref(), &wls, &rules);
+        // Build structured cascade plan for the Strategy tab (preserve existing plan on resume)
+        if initial_state.cascade_plan.is_empty() {
+            initial_state.cascade_plan = config.stages.iter().enumerate().map(|(i, stage)| {
+                let label = match stage {
+                    cascade::CascadeStage::PotfileCheck => "Potfile recovery (hashcat --show / john --show)".to_string(),
+                    cascade::CascadeStage::WordlistAttack { wordlist, rules } => {
+                        let wl_name = wordlist.file_name().unwrap_or_default().to_string_lossy();
+                        let wl_size = wordlist.metadata().map(|m| format_size(m.len())).unwrap_or_else(|_| "?".into());
+                        match rules {
+                            Some(r) => format!("Wordlist: {} ({}) + Rules: {}", wl_name, wl_size, r.file_name().unwrap_or_default().to_string_lossy()),
+                            None => format!("Wordlist: {} ({})", wl_name, wl_size),
+                        }
                     }
-                }
-                cascade::CascadeStage::MaskAttack { masks } => format!("Mask attack ({} patterns)", masks.len()),
-                cascade::CascadeStage::IncrementalBrute { min_len, max_len, charset } => {
-                    format!("Brute force {}-{} chars ({})", min_len, max_len, charset)
-                }
-            };
-            format!("Stage {}: {}", i + 1, label)
-        }).collect();
+                    cascade::CascadeStage::MaskAttack { masks } => format!("Mask attack ({} patterns)", masks.len()),
+                    cascade::CascadeStage::IncrementalBrute { min_len, max_len, charset } => {
+                        format!("Brute force {}-{} chars ({})", min_len, max_len, charset)
+                    }
+                };
+                format!("Stage {}: {}", i + 1, label)
+            }).collect();
+        }
         Some(config)
     } else {
         None
@@ -522,13 +591,19 @@ async fn main() -> Result<()> {
 
         let s = state.lock().await;
         println!("\n[*] Recovered {} hashes", s.recovered.len());
-        for r in &s.recovered { println!("{}: {}", r.hash, r.plaintext); }
+        for r in &s.recovered {
+            if r.accounts.is_empty() {
+                println!("{}: {}", r.hash, r.plaintext);
+            } else {
+                println!("{}: {} [{}]", r.hash, r.plaintext, r.accounts.join(", "));
+            }
+        }
         if let Some(export_path) = &args.export { export_results(export_path, &s.recovered)?; }
 
         if let Some(report_path) = &args.report {
             let rpt = report::generate_report(&s);
             let html = report::render_html(&rpt);
-            fs::write(report_path, html)?;
+            crack_ng::fs_util::write_private_file_atomic(report_path, html.as_bytes())?;
             println!("[+] Report written to {}", report_path.display());
         }
 
@@ -565,7 +640,7 @@ async fn main() -> Result<()> {
     let state_bg = state.clone();
     let args_clone = args.clone();
 
-    tokio::spawn(async move {
+    let orch_handle = tokio::spawn(async move {
         if let Some(config) = cascade_config {
             run_cascade_orchestrator(&args_clone, state_bg, config).await;
         } else {
@@ -620,14 +695,14 @@ async fn main() -> Result<()> {
                     KeyCode::Char('q') | KeyCode::Char('Q') => {
                         st.quit_requested = true;
                         if let Some(pid) = st.active_child_pid {
-                            unsafe { libc::kill(pid as i32, libc::SIGTERM); }
+                            crack_ng::fs_util::terminate_pid(pid);
                         }
                         break;
                     }
                     KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                         st.quit_requested = true;
                         if let Some(pid) = st.active_child_pid {
-                            unsafe { libc::kill(pid as i32, libc::SIGTERM); }
+                            crack_ng::fs_util::terminate_pid(pid);
                         }
                         break;
                     }
@@ -673,6 +748,9 @@ async fn main() -> Result<()> {
                     KeyCode::Char('s') | KeyCode::Char('S') => {
                         if st.overall_status != "Finished" && st.cascade_stage.is_some() {
                             st.skip_stage_requested = true;
+                            if let Some(pid) = st.active_child_pid {
+                                crack_ng::fs_util::terminate_pid(pid);
+                            }
                             st.push_log("[*] Skip requested -- advancing to next cascade stage...".to_string());
                         } else if st.overall_status != "Finished" {
                             st.push_log("[!] Skip is only available in cascade mode.".to_string());
@@ -688,6 +766,9 @@ async fn main() -> Result<()> {
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
+
+    // Give the background orchestrator a brief window to finish child cleanup / final harvest
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), orch_handle).await;
 
     let s = state.lock().await;
 
@@ -707,7 +788,7 @@ async fn main() -> Result<()> {
     if let Some(report_path) = &args.report {
         let rpt = report::generate_report(&s);
         let html = report::render_html(&rpt);
-        fs::write(report_path, html)?;
+        crack_ng::fs_util::write_private_file_atomic(report_path, html.as_bytes())?;
         println!("[+] Report written to {}", report_path.display());
     }
 
@@ -729,6 +810,9 @@ fn format_size(bytes: u64) -> String {
 /// Detect binary / non-hash input files and return extraction guidance.
 /// Returns None if the file appears to be a text hash file.
 fn detect_binary_input(path: &Path) -> Option<String> {
+    if !path.exists() {
+        return None;
+    }
     // Check file extension first (fast path)
     let ext = path.extension()
         .map(|e| e.to_string_lossy().to_lowercase())

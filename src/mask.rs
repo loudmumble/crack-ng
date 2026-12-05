@@ -60,7 +60,7 @@ fn generate_structural_masks(passwords: &[&String]) -> Vec<String> {
                 // Ucfirst word (4-8 chars) + 4 digits + optional special
                 for word_len in 4..=8 {
                     let word_mask: String = std::iter::once("?u")
-                        .chain(std::iter::repeat_n("?l", word_len - 1))
+                        .chain(std::iter::repeat("?l").take(word_len - 1))
                         .collect::<Vec<_>>()
                         .join("");
                     extra_masks.push(format!("{}?d?d?d?d", word_mask));
@@ -72,12 +72,12 @@ fn generate_structural_masks(passwords: &[&String]) -> Vec<String> {
                 let alpha_len = pw.chars().take_while(|c| c.is_ascii_alphabetic()).count();
                 if alpha_len >= 3 {
                     let word_mask: String = std::iter::once("?u")
-                        .chain(std::iter::repeat_n("?l", alpha_len - 1))
+                        .chain(std::iter::repeat("?l").take(alpha_len - 1))
                         .collect::<Vec<_>>()
                         .join("");
                     for d in 1..=4 {
                         let digits: String =
-                            std::iter::repeat_n("?d", d).collect::<Vec<_>>().join("");
+                            std::iter::repeat("?d").take(d).collect::<Vec<_>>().join("");
                         extra_masks.push(format!("{}{}", word_mask, digits));
                     }
                 }
@@ -139,4 +139,71 @@ fn classify_structure(password: &str) -> String {
     }
 
     "mixed".to_string()
+}
+
+/// Extract targeted base words from cracked plaintexts and parsed account identifiers
+/// (usernames / domains) to seed an adaptive wordlist+rules cascade stage.
+pub fn generate_targeted_seed_words(plaintexts: &[String], accounts: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut seeds = Vec::new();
+
+    let mut push_variants = |raw: &str| {
+        let lower = raw.to_ascii_lowercase();
+        if lower.len() < 3 || !lower.is_ascii() {
+            return;
+        }
+        if seen.insert(lower.clone()) {
+            seeds.push(lower.clone());
+        }
+        let mut chars = lower.chars();
+        if let Some(first) = chars.next() {
+            let titled = format!("{}{}", first.to_ascii_uppercase(), chars.as_str());
+            if seen.insert(titled.clone()) {
+                seeds.push(titled);
+            }
+        }
+    };
+
+    for pw in plaintexts {
+        let alpha_prefix: String = pw.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+        if alpha_prefix.len() >= 3 {
+            push_variants(&alpha_prefix);
+        }
+        // Also extract any alphabetic word runs separated by digits/specials
+        for tok in pw.split(|c: char| !c.is_ascii_alphabetic()) {
+            if tok.len() >= 3 {
+                push_variants(tok);
+            }
+        }
+    }
+
+    for acct in accounts {
+        for tok in acct.split(['\\', '@', '.', '_', '-', '/']) {
+            let clean: String = tok.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+            if clean.len() >= 3 {
+                push_variants(&clean);
+            }
+        }
+    }
+
+    seeds.truncate(5000);
+    seeds
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_generate_targeted_seed_words() {
+        let plaintexts = vec!["Summer2024!".to_string(), "123456".to_string()];
+        let accounts = vec!["ACME\\jdoe".to_string()];
+        let seeds = generate_targeted_seed_words(&plaintexts, &accounts);
+        assert!(seeds.contains(&"summer".to_string()));
+        assert!(seeds.contains(&"Summer".to_string()));
+        assert!(seeds.contains(&"acme".to_string()));
+        assert!(seeds.contains(&"Acme".to_string()));
+        assert!(seeds.contains(&"jdoe".to_string()));
+        assert!(seeds.contains(&"Jdoe".to_string()));
+    }
 }

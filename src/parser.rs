@@ -71,34 +71,39 @@ pub fn detect_format(content: &str) -> InputFormat {
         return InputFormat::Shadow;
     }
 
-    // Check for Kerberoast: lines starting with $krb5tgs$
+    // Check for Kerberoast: require majority so mixed hash files fall through to RawHashes
+    // (where SIGNATURES still identifies $krb5tgs$ alongside other hash types).
     let kerb_count = sample_lines
         .iter()
         .filter(|l| l.starts_with("$krb5tgs$"))
         .count();
-    if kerb_count > 0 {
+    if kerb_count > sample_lines.len() / 2 {
         return InputFormat::Kerberoast;
     }
 
-    // Check for AS-REP roast: lines starting with $krb5asrep$
+    // Check for AS-REP roast: require majority so mixed files are not truncated
     let asrep_count = sample_lines
         .iter()
         .filter(|l| l.starts_with("$krb5asrep$"))
         .count();
-    if asrep_count > 0 {
+    if asrep_count > sample_lines.len() / 2 {
         return InputFormat::AsrepRoast;
     }
 
-    // Check for Responder format: user::domain:challenge:hash:blob
-    // Validate that parts[3] (server challenge) is exactly 16 hex characters.
+    // Check for Responder format: NetNTLMv2 (challenge=16 hex) or NetNTLMv1 (lm_resp=48 hex, nt_resp=48 hex)
     let responder_count = sample_lines
         .iter()
         .filter(|line| {
             let parts: Vec<&str> = line.split(':').collect();
-            parts.len() >= 6
-                && parts[1].is_empty()
-                && parts[3].len() == 16
+            if parts.len() < 6 || !parts[1].is_empty() {
+                return false;
+            }
+            let is_v2 = parts[3].len() == 16 && parts[3].chars().all(|c| c.is_ascii_hexdigit());
+            let is_v1 = parts[3].len() == 48
+                && parts[4].len() == 48
                 && parts[3].chars().all(|c| c.is_ascii_hexdigit())
+                && parts[4].chars().all(|c| c.is_ascii_hexdigit());
+            is_v2 || is_v1
         })
         .count();
     if responder_count > sample_lines.len() / 2 {
@@ -170,8 +175,11 @@ fn parse_secretsdump(content: &str) -> Vec<ParsedHash> {
             continue;
         }
 
-        // Skip empty/disabled NTLM hashes
-        if ntlm_hash.to_lowercase() == EMPTY_NTLM {
+        // Skip empty/disabled or malformed NTLM hashes
+        if ntlm_hash.len() != 32
+            || !ntlm_hash.chars().all(|c| c.is_ascii_hexdigit())
+            || ntlm_hash.to_lowercase() == EMPTY_NTLM
+        {
             continue;
         }
 
@@ -198,7 +206,10 @@ fn parse_secretsdump(content: &str) -> Vec<ParsedHash> {
             forced_algo: Some(("NTLM", "1000", "nt")),
         });
 
-        if lm_hash.to_lowercase() != EMPTY_LM && !lm_hash.is_empty() {
+        if lm_hash.len() == 32
+            && lm_hash.chars().all(|c| c.is_ascii_hexdigit())
+            && lm_hash.to_lowercase() != EMPTY_LM
+        {
             results.push(ParsedHash {
                 hash: lm_hash.to_string(),
                 username: Some(clean_user),
@@ -327,12 +338,23 @@ fn parse_responder(content: &str) -> Vec<ParsedHash> {
             Some(parts[2].to_string())
         };
 
+        // Distinguish NetNTLMv1 (48-hex responses) vs NetNTLMv2 (16-hex challenge)
+        let is_v1 = parts[3].len() == 48
+            && parts[4].len() == 48
+            && parts[3].chars().all(|c| c.is_ascii_hexdigit())
+            && parts[4].chars().all(|c| c.is_ascii_hexdigit());
+        let forced_algo = if is_v1 {
+            Some(("NetNTLMv1", "5500", "netntlm"))
+        } else {
+            Some(("NetNTLMv2", "5600", "netntlmv2"))
+        };
+
         results.push(ParsedHash {
             hash: line.to_string(),
             username,
             domain,
             original_line: line.to_string(),
-            forced_algo: Some(("NetNTLMv2", "5600", "netntlmv2")),
+            forced_algo,
         });
     }
 
@@ -393,4 +415,46 @@ fn extract_kerberos_domain(hash: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_mixed_file_with_kerberoast_is_raw_not_truncated() {
+        let content = format!(
+            "{}\n{}\n$krb5tgs$23$*svc$CORP$http/srv*$deadbeef\n",
+            "5f4dcc3b5aa765d61d8327deb882cf99",
+            "098f6bcd4621d373cade4e832627b4f6",
+        );
+        assert_eq!(detect_format(&content), InputFormat::RawHashes);
+    }
+
+    #[test]
+    fn test_secretsdump_skips_machine_and_empty_and_malformed() {
+        let content = "\
+CORP\\alice:1001:aad3b435b51404eeaad3b435b51404ee:32ed87b87c427c7a25c2ba7f01a6812b:::\n\
+DC01$:1002:aad3b435b51404eeaad3b435b51404ee:32ed87b87c427c7a25c2ba7f01a6812b:::\n\
+disabled:1003:aad3b435b51404eeaad3b435b51404ee:31d6cfe0d16ae931b73c59d7e0c089c0:::\n\
+badline:1004:nothex:nothex:::\n";
+        assert_eq!(detect_format(content), InputFormat::SecretsDump);
+        let parsed = parse_input(content, InputFormat::SecretsDump);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].username.as_deref(), Some("alice"));
+        assert_eq!(parsed[0].domain.as_deref(), Some("CORP"));
+        assert_eq!(parsed[0].forced_algo, Some(("NTLM", "1000", "nt")));
+    }
+
+    #[test]
+    fn test_responder_distinguishes_v1_and_v2() {
+        let v1 = format!("alice::CORP:{}:{}:{}", "a".repeat(48), "b".repeat(48), "c".repeat(16));
+        let v2 = format!("bob::CORP:{}:{}:{}", "a".repeat(16), "b".repeat(32), "c".repeat(64));
+        let content = format!("{}\n{}\n", v1, v2);
+        assert_eq!(detect_format(&content), InputFormat::Responder);
+        let parsed = parse_input(&content, InputFormat::Responder);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].forced_algo, Some(("NetNTLMv1", "5500", "netntlm")));
+        assert_eq!(parsed[1].forced_algo, Some(("NetNTLMv2", "5600", "netntlmv2")));
+    }
 }

@@ -1,5 +1,5 @@
-use crate::cascade::{inject_dynamic_masks, CascadeConfig, CascadeStage};
-use crate::mask::analyze_cracked_passwords;
+use crate::cascade::{inject_dynamic_masks, inject_targeted_wordlist, CascadeConfig, CascadeStage};
+use crate::mask::{analyze_cracked_passwords, generate_targeted_seed_words};
 use crate::session::save_session;
 use crate::state::{Args, CrackState, ExportRecord};
 use chrono::Local;
@@ -32,8 +32,85 @@ pub struct HardwareProfile {
     pub use_optimized_kernels: bool,
 }
 
+/// Parse `hashcat -I` output to discover the best GPU across CUDA, HIP (AMD ROCm),
+/// Metal (Apple Silicon), and OpenCL backends. Explicitly skips CPU-only OpenCL devices.
+pub fn parse_hashcat_devices(output: &str) -> Option<(String, u64)> {
+    let mut best: Option<(String, u64)> = None;
+    let mut in_cuda_or_hip = false;
+    let mut cur_is_gpu: Option<bool> = None;
+    let mut cur_name: Option<String> = None;
+    let mut cur_mem_mb: Option<u64> = None;
+
+    let flush_device = |is_gpu: Option<bool>,
+                        in_ch: bool,
+                        name: &mut Option<String>,
+                        mem: &mut Option<u64>,
+                        best: &mut Option<(String, u64)>| {
+        let gpu_ok = is_gpu.unwrap_or(in_ch);
+        if gpu_ok {
+            if let Some(n) = name.take() {
+                let m = mem.take().unwrap_or(0);
+                if best.as_ref().map_or(true, |(_, bm)| m >= *bm) {
+                    *best = Some((n, m));
+                }
+                return;
+            }
+        }
+        *name = None;
+        *mem = None;
+    };
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.starts_with("CUDA Info:") || line.starts_with("HIP Info:") {
+            flush_device(cur_is_gpu, in_cuda_or_hip, &mut cur_name, &mut cur_mem_mb, &mut best);
+            in_cuda_or_hip = true;
+            cur_is_gpu = None;
+            continue;
+        }
+        if line.starts_with("OpenCL Info:") || line.starts_with("Metal Info:") {
+            flush_device(cur_is_gpu, in_cuda_or_hip, &mut cur_name, &mut cur_mem_mb, &mut best);
+            in_cuda_or_hip = false;
+            cur_is_gpu = None;
+            continue;
+        }
+        if line.starts_with("Backend Device ID #") {
+            flush_device(cur_is_gpu, in_cuda_or_hip, &mut cur_name, &mut cur_mem_mb, &mut best);
+            cur_is_gpu = if in_cuda_or_hip { Some(true) } else { None };
+            continue;
+        }
+        if let Some((_, val)) = line.split_once(':') {
+            let key = line.split(':').next().unwrap_or("").trim().trim_end_matches('.');
+            let val = val.trim();
+            match key {
+                "Type" => {
+                    cur_is_gpu = Some(val.eq_ignore_ascii_case("GPU"));
+                }
+                "Name" => {
+                    if !val.is_empty() {
+                        cur_name = Some(val.to_string());
+                    }
+                }
+                "Memory.Total" => {
+                    // Format: "24564 MB (limited to ...)" or "36864 MB"
+                    if let Some(num_str) = val.split_whitespace().next() {
+                        if let Ok(mb) = num_str.parse::<u64>() {
+                            cur_mem_mb = Some(mb);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    flush_device(cur_is_gpu, in_cuda_or_hip, &mut cur_name, &mut cur_mem_mb, &mut best);
+    best
+}
+
 pub fn detect_hardware() -> HardwareProfile {
-    let (has_gpu, gpu_name, gpu_memory) = match std::process::Command::new("nvidia-smi")
+    // Fast path: NVIDIA GPU via nvidia-smi
+    let nvidia = match std::process::Command::new("nvidia-smi")
         .arg("--query-gpu=name,memory.total")
         .arg("--format=csv,noheader,nounits")
         .output()
@@ -47,9 +124,34 @@ pub fn detect_hardware() -> HardwareProfile {
                 .get(1)
                 .and_then(|s| s.trim().parse().ok())
                 .unwrap_or(0);
-            (true, name, mem)
+            if !name.is_empty() {
+                Some((name, mem))
+            } else {
+                None
+            }
         }
-        _ => (false, String::new(), 0),
+        _ => None,
+    };
+
+    // Fallback: multi-vendor GPU detection via `hashcat -I` (AMD ROCm/HIP, OpenCL, Apple Metal)
+    let detected = nvidia.or_else(|| {
+        std::process::Command::new("hashcat")
+            .arg("-I")
+            .output()
+            .ok()
+            .and_then(|out| {
+                let combined = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                parse_hashcat_devices(&combined)
+            })
+    });
+
+    let (has_gpu, gpu_name, gpu_memory) = match detected {
+        Some((name, mem)) => (true, name, mem),
+        None => (false, String::new(), 0),
     };
 
     // Workload profile based on VRAM:
@@ -151,6 +253,7 @@ fn parse_hashcat_line(
                 plaintext: parts[1].to_string(),
                 algo: algo_name.to_string(),
                 timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                ..Default::default()
             };
             if s.insert_recovered(record) {
                 s.jobs[job_idx].cracked += 1;
@@ -179,105 +282,115 @@ fn format_speed(hashes_per_sec: u64) -> String {
 }
 
 fn parse_hashcat_status_json(s: &mut CrackState, line: &str, job_idx: usize) {
-    // Lightweight JSON parsing without pulling in a full JSON parser for status.
-    // hashcat --status-json emits: {"session":"...","guess":{},"status":3,
-    //   "target":"...","progress":[cur,total],"restore_point":...,
-    //   "recovered_hashes":[cur,total],"recovered_salts":[cur,total],
-    //   "rejected":0,"devices":[{"device_id":1,"speed":12345,...,"temp":65}],...
-    //   "time_start":..., "estimated_stop":...}
+    let val: serde_json::Value = match serde_json::from_str(line) {
+        Ok(v) => v,
+        Err(_) => return,
+    };
 
-    // Extract aggregate speed from all devices (sum) and max temp
-    let total_speed: u64 = extract_all_json_fields(line, "\"speed\"")
-        .iter()
-        .filter_map(|s| s.parse::<u64>().ok())
-        .sum();
-    if total_speed > 0 {
-        s.jobs[job_idx].speed = format_speed(total_speed);
+    // Extract aggregate speed and max GPU temp across all devices
+    let mut total_speed: u64 = 0;
+    let mut max_temp: Option<u64> = None;
+
+    if let Some(devices) = val.get("devices").and_then(|d| d.as_array()) {
+        for dev in devices {
+            if let Some(spd) = dev.get("speed").and_then(|v| v.as_u64()) {
+                total_speed = total_speed.saturating_add(spd);
+            }
+            if let Some(temp) = dev.get("temp").and_then(|v| v.as_u64()) {
+                max_temp = Some(max_temp.map_or(temp, |cur| cur.max(temp)));
+            }
+        }
     }
 
-    // Compute ETA from progress[current,total] and speed. Single code path.
+    // Update speed (always recompute from base speed so [tempC] never accumulates)
     if total_speed > 0 {
-        if let Some(prog_start) = line.find("\"progress\"") {
-            let after = &line[prog_start..];
-            if let Some(bracket) = after.find('[') {
-                let inner = &after[bracket + 1..];
-                if let Some(bracket_end) = inner.find(']') {
-                    let nums: Vec<&str> = inner[..bracket_end].split(',').collect();
-                    if nums.len() == 2 {
-                        if let (Ok(cur), Ok(tot)) = (
-                            nums[0].trim().parse::<u64>(),
-                            nums[1].trim().parse::<u64>(),
-                        ) {
-                            if tot > 0 && cur < tot {
-                                let remaining_secs = (tot - cur) / total_speed;
-                                s.jobs[job_idx].eta_seconds = remaining_secs as i64;
-                                let h = remaining_secs / 3600;
-                                let m = (remaining_secs % 3600) / 60;
-                                let sec = remaining_secs % 60;
-                                s.jobs[job_idx].eta = format!("{:02}:{:02}:{:02}", h, m, sec);
-                            } else {
-                                s.jobs[job_idx].eta_seconds = 0;
-                                s.jobs[job_idx].eta = "<1s".to_string();
-                            }
+        let base = format_speed(total_speed);
+        s.jobs[job_idx].speed = match max_temp {
+            Some(temp) => format!("{} [{}C]", base, temp),
+            None => base,
+        };
+    } else if let Some(temp) = max_temp {
+        // Strip any prior " [NNNC]" suffix before appending current temp
+        let prev = s.jobs[job_idx]
+            .speed
+            .split(" [")
+            .next()
+            .unwrap_or("-")
+            .to_string();
+        s.jobs[job_idx].speed = format!("{} [{}C]", prev, temp);
+    }
+
+    // Compute ETA from progress[current, total] and speed
+    if total_speed > 0 {
+        if let Some(prog) = val.get("progress").and_then(|p| p.as_array()) {
+            if prog.len() == 2 {
+                if let (Some(cur), Some(tot)) = (prog[0].as_u64(), prog[1].as_u64()) {
+                    if tot > 0 && cur < tot {
+                        let remaining_secs = (tot - cur) / total_speed;
+                        s.jobs[job_idx].eta_seconds = remaining_secs as i64;
+                        if remaining_secs == 0 {
+                            s.jobs[job_idx].eta = "<1s".to_string();
+                        } else {
+                            let h = remaining_secs / 3600;
+                            let m = (remaining_secs % 3600) / 60;
+                            let sec = remaining_secs % 60;
+                            s.jobs[job_idx].eta = format!("{:02}:{:02}:{:02}", h, m, sec);
                         }
+                    } else {
+                        s.jobs[job_idx].eta_seconds = 0;
+                        s.jobs[job_idx].eta = "<1s".to_string();
                     }
                 }
             }
         }
     }
-
-    // Extract max GPU temp across all devices
-    let max_temp: Option<u64> = extract_all_json_fields(line, "\"temp\"")
-        .iter()
-        .filter_map(|s| s.parse::<u64>().ok())
-        .max();
-    if let Some(temp) = max_temp {
-        s.jobs[job_idx].speed = format!("{} [{}C]", s.jobs[job_idx].speed, temp);
-    }
 }
 
-fn extract_json_field_at<'a>(json: &'a str, key: &str, start: usize) -> Option<&'a str> {
-    let search_str = &json[start..];
-    let pos = search_str.find(key)?;
-    let after_key = &search_str[pos + key.len()..];
-    // Skip ':' and whitespace
-    let value_start = after_key.find(|c: char| c != ':' && c != ' ')?;
-    let value_str = &after_key[value_start..];
-    // Find end of numeric value
-    let end = value_str
-        .find(|c: char| !c.is_ascii_digit() && c != '.' && c != '-')
-        .unwrap_or(value_str.len());
-    if end == 0 {
-        return None;
-    }
-    Some(&value_str[..end])
-}
+/// Parse a JtR `--progress-every` status line (emitted to stderr or stdout):
+/// e.g. `0g 0:00:00:05 12.34% (ETA: 00:00:35) 0g/s 1234Kp/s 1234Kc/s 1234KC/s ...`
+/// Returns `true` if the line was recognized as a JtR status update.
+pub fn parse_jtr_status_line(s: &mut CrackState, line: &str, job_idx: usize) -> bool {
+    // Must contain a candidate speed token ending in "p/s" (e.g. "4560p/s", "1234Kp/s")
+    let speed_tok = line
+        .split_whitespace()
+        .find(|t| t.ends_with("p/s") && t.len() > 3 && t.chars().next().is_some_and(|c| c.is_ascii_digit()));
+    let Some(speed) = speed_tok else {
+        return false;
+    };
 
-/// Extract ALL occurrences of a numeric field from a JSON string.
-/// Used for multi-device arrays where "speed" and "temp" appear per GPU.
-fn extract_all_json_fields<'a>(json: &'a str, key: &str) -> Vec<&'a str> {
-    let mut results = Vec::new();
-    let mut offset = 0;
-    while offset < json.len() {
-        if let Some(pos) = json[offset..].find(key) {
-            let abs_pos = offset + pos;
-            if let Some(val) = extract_json_field_at(json, key, abs_pos) {
-                results.push(val);
+    let pct_tok = line
+        .split_whitespace()
+        .find(|t| t.ends_with('%') && t.chars().next().is_some_and(|c| c.is_ascii_digit()));
+
+    if job_idx < s.jobs.len() {
+        s.jobs[job_idx].speed = match pct_tok {
+            Some(pct) => format!("{} ({})", speed, pct),
+            None => speed.to_string(),
+        };
+
+        if let Some(eta_pos) = line.find("(ETA:") {
+            let after = &line[eta_pos + 5..];
+            if let Some(end_paren) = after.find(')') {
+                let eta = after[..end_paren].trim();
+                if !eta.is_empty() {
+                    s.jobs[job_idx].eta = eta.to_string();
+                }
             }
-            offset = abs_pos + key.len();
-        } else {
-            break;
         }
     }
-    results
+    true
 }
 
 fn parse_jtr_line(
     s: &mut CrackState,
     line: &str,
-    _job_idx: usize,
+    job_idx: usize,
     _algo_name: &str,
 ) -> bool {
+    if parse_jtr_status_line(s, line, job_idx) {
+        return false;
+    }
+
     // Skip JtR informational/status lines
     if line.contains("Loaded")
         || line.contains("remaining")
@@ -374,21 +487,20 @@ fn harvest_jtr_results(
         // Potfile cross-reference: read JtR potfiles and match against our hash file
         harvest_from_potfiles(s, job_idx, &original_hashes, algo_name);
     } else {
-        // Standard parsing: hash:plaintext from --show output
+        // Standard parsing: hash:plaintext from --show output (preserving colons inside plaintext)
         for line in output.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.contains("password hash") {
+            let line = line.trim_end_matches(['\r', '\n']);
+            if line.trim().is_empty() || line.contains("password hash") {
                 continue;
             }
-            if let Some(sep_pos) = line.rfind(':') {
-                let hash_part = &line[..sep_pos];
-                let plain_part = &line[sep_pos + 1..];
+            if let Some((hash_part, plain_part)) = crate::potfile::split_hash_and_plaintext(line) {
                 if !hash_part.is_empty() && !plain_part.is_empty() {
                     let record = ExportRecord {
                         hash: hash_part.to_string(),
                         plaintext: plain_part.to_string(),
                         algo: algo_name.to_string(),
                         timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                        ..Default::default()
                     };
                     if s.insert_recovered(record) {
                         s.jobs[job_idx].cracked += 1;
@@ -432,19 +544,29 @@ fn harvest_from_potfiles(
             if pot.exists() {
                 potfile_paths.push(pot);
             }
-            // If it's a wrapper script, also check the actual binary's directory
-            if let Ok(content) = std::fs::read_to_string(&john_bin) {
-                for line in content.lines() {
-                    if line.contains("exec ") || line.contains("john") {
-                        // Extract path from "exec /path/to/john" pattern
-                        for word in line.split_whitespace() {
-                            if word.contains("/john") && !word.starts_with('#') {
-                                let real_dir = std::path::Path::new(word)
-                                    .parent()
-                                    .unwrap_or(std::path::Path::new("."));
-                                let pot = real_dir.join("john.pot");
-                                if pot.exists() {
-                                    potfile_paths.push(pot);
+            // If it's a shell wrapper script (starts with "#!"), also check the target binary's dir.
+            // Never read ELF binaries into memory.
+            let is_script = std::fs::File::open(&john_bin)
+                .ok()
+                .and_then(|mut f| {
+                    use std::io::Read;
+                    let mut magic = [0u8; 2];
+                    f.read_exact(&mut magic).ok().map(|_| magic == *b"#!")
+                })
+                .unwrap_or(false);
+            if is_script {
+                if let Ok(content) = std::fs::read_to_string(&john_bin) {
+                    for line in content.lines() {
+                        if line.contains("exec ") || line.contains("john") {
+                            for word in line.split_whitespace() {
+                                if word.contains("/john") && !word.starts_with('#') {
+                                    let real_dir = std::path::Path::new(word)
+                                        .parent()
+                                        .unwrap_or(std::path::Path::new("."));
+                                    let pot = real_dir.join("john.pot");
+                                    if pot.exists() {
+                                        potfile_paths.push(pot);
+                                    }
                                 }
                             }
                         }
@@ -472,27 +594,22 @@ fn harvest_from_potfiles(
             Err(_) => continue,
         };
         for line in content.lines() {
-            let line = line.trim();
-            if line.is_empty() {
+            let line = line.trim_end_matches(['\r', '\n']);
+            if line.trim().is_empty() {
                 continue;
             }
-            // Potfile format: [prefix$]hash:plaintext
-            // Split on LAST colon to get plaintext
-            if let Some(sep_pos) = line.rfind(':') {
-                let hash_part = &line[..sep_pos];
-                let plain_part = &line[sep_pos + 1..];
+            if let Some((hash_part, plain_part)) = crate::potfile::split_hash_and_plaintext(line) {
                 if hash_part.is_empty() || plain_part.is_empty() {
                     continue;
                 }
-                // Strip JtR format prefix (e.g. "$dynamic_0$" for raw-md5)
-                // These prefixes follow the pattern: $format_name$actual_hash
-                let raw_hash = strip_jtr_prefix(hash_part);
+                let raw_hash = crate::potfile::strip_jtr_prefix(hash_part);
                 if original_hashes.contains(&raw_hash.to_lowercase()) {
                     let record = ExportRecord {
                         hash: raw_hash.to_string(),
                         plaintext: plain_part.to_string(),
                         algo: algo_name.to_string(),
                         timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                        ..Default::default()
                     };
                     if s.insert_recovered(record) {
                         s.jobs[job_idx].cracked += 1;
@@ -501,51 +618,6 @@ fn harvest_from_potfiles(
             }
         }
     }
-}
-
-/// Strip JtR format prefix from a potfile hash entry.
-/// JtR prefixes hashes in the potfile with `$format$` identifiers:
-///   `$dynamic_0$5f4dcc3b...` -> `5f4dcc3b...`
-///   `$SHA256$abc123...` -> `abc123...`
-/// For structured hashes ($6$, $2a$, $krb5tgs$, etc.) the prefix IS part of
-/// the hash, so we only strip prefixes that JtR adds for "raw" hash formats
-/// where the original input was a bare hex string.
-fn strip_jtr_prefix(hash: &str) -> &str {
-    if !hash.starts_with('$') {
-        return hash;
-    }
-    // Known JtR potfile prefixes for raw/simple hash formats.
-    // These are added by JtR and not part of the original hash.
-    const RAW_PREFIXES: &[&str] = &[
-        "$dynamic_",  // $dynamic_0$ (raw-md5), $dynamic_26$ (raw-sha1), etc.
-        "$SHA256$",
-        "$SHA512$",
-        "$SHA384$",
-        "$SHA$",      // raw-sha1 alternate
-        "$MD5$",
-        "$MD4$",
-        "$NT$",
-        "$LM$",
-        "$HEX$",
-        "$LION$",
-        "$MYSQLSHA1$",
-        "$oracle11$",
-        "$mssql05$",
-        "$mssql$",
-    ];
-    for prefix in RAW_PREFIXES {
-        if let Some(stripped) = hash.strip_prefix(prefix) {
-            // For $dynamic_N$ the closing $ comes after the number
-            if *prefix == "$dynamic_" {
-                if let Some(end) = hash[1..].find('$') {
-                    return &hash[end + 2..];
-                }
-            } else {
-                return stripped;
-            }
-        }
-    }
-    hash
 }
 
 // ---------------------------------------------------------------------------
@@ -601,6 +673,9 @@ fn spawn_output_readers(
         let mut reader = BufReader::new(stderr).lines();
         while let Ok(Some(line)) = reader.next_line().await {
             let mut s = st_err.lock().await;
+            if !is_hashcat && parse_jtr_status_line(&mut s, &line, job_idx) {
+                continue;
+            }
             s.push_log(format!("[!] {}", line));
         }
     });
@@ -693,7 +768,7 @@ async fn wait_if_paused(state: &Arc<Mutex<CrackState>>) {
     loop {
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         let s = state.lock().await;
-        if !s.is_paused {
+        if !s.is_paused || s.quit_requested {
             break;
         }
     }
@@ -706,6 +781,135 @@ async fn wait_if_paused(state: &Arc<Mutex<CrackState>>) {
 // ---------------------------------------------------------------------------
 // Standard orchestrator
 // ---------------------------------------------------------------------------
+
+/// Compute a per-job checkpoint base path inside `<session_dir>/<name>/checkpoints/`.
+pub fn checkpoint_base_path(
+    session_name: &str,
+    job_id: usize,
+    stage_idx: Option<usize>,
+) -> std::path::PathBuf {
+    let ckpt_dir = crate::session::get_session_dir()
+        .join(session_name)
+        .join("checkpoints");
+    let _ = crate::fs_util::ensure_private_dir(&ckpt_dir);
+    let fname = match stage_idx {
+        Some(s) => format!("job_{}_s{}", job_id, s),
+        None => format!("job_{}", job_id),
+    };
+    ckpt_dir.join(fname)
+}
+
+/// Apply native engine checkpointing (`--session`) or mid-attack restore (`--restore`)
+/// when a checkpoint file already exists. Returns `(command, restored_from_checkpoint)`.
+pub fn apply_checkpoint_or_restore(
+    mut cmd: Command,
+    is_hashcat: bool,
+    ckpt_base: &std::path::Path,
+    session_key: &str,
+    stage_timeout: Option<u64>,
+) -> (Command, bool) {
+    if is_hashcat {
+        let hc_restore_exists = home::home_dir().is_some_and(|h| {
+            h.join(".local")
+                .join("share")
+                .join("hashcat")
+                .join("sessions")
+                .join(format!("{}.restore", session_key))
+                .exists()
+                || h.join(".hashcat")
+                    .join(format!("{}.restore", session_key))
+                    .exists()
+        });
+        if hc_restore_exists {
+            let mut restore = Command::new("hashcat");
+            restore.arg(format!("--session={}", session_key));
+            restore.arg("--restore");
+            restore.arg("--status").arg("--status-json").arg("--status-timer=5").arg("--quiet");
+            restore.arg("--separator").arg(format!("{}", HASHCAT_SEPARATOR));
+            if let Some(secs) = stage_timeout {
+                restore.arg(format!("--runtime={}", secs.max(1)));
+            }
+            return (restore, true);
+        }
+        cmd.arg(format!("--session={}", session_key));
+        (cmd, false)
+    } else {
+        let rec_path = ckpt_base.with_extension("rec");
+        if rec_path.exists() {
+            let mut restore = Command::new("john");
+            restore.arg(format!("--restore={}", ckpt_base.display()));
+            restore.arg("--progress-every=5");
+            if let Some(secs) = stage_timeout {
+                restore.arg(format!("--max-run-time={}", secs.max(1)));
+            }
+            return (restore, true);
+        }
+        cmd.arg(format!("--session={}", ckpt_base.display()));
+        (cmd, false)
+    }
+}
+
+fn cleanup_checkpoint(ckpt_base: &std::path::Path) {
+    let _ = std::fs::remove_file(ckpt_base.with_extension("rec"));
+    let _ = std::fs::remove_file(ckpt_base.with_extension("log"));
+}
+
+/// Build the standard (non-cascade) Hashcat or JtR command for a job.
+/// Ensures Hashcat receives `<hashfile>` BEFORE any wordlist or brute-force mask.
+fn build_standard_command(
+    args: &Args,
+    job: &crate::state::Job,
+    resolved_wordlist: Option<&std::path::PathBuf>,
+    use_gpu: bool,
+    hw: &HardwareProfile,
+) -> (Command, bool) {
+    if let (true, Some(mode)) = (use_gpu, &job.hashcat_mode) {
+        let mut c = Command::new("hashcat");
+        c.arg("-m").arg(mode);
+        let default_brute = args.attack_mode.is_none() && resolved_wordlist.is_none();
+        if let Some(a) = &args.attack_mode {
+            c.arg("-a").arg(a);
+        } else if resolved_wordlist.is_some() {
+            c.arg("-a").arg("0");
+        } else {
+            c.arg("-a").arg("3");
+        }
+        // Hashcat requires <hashfile> BEFORE <wordlist|mask>
+        c.arg(&job.hash_file_path);
+        if let Some(w) = resolved_wordlist {
+            c.arg(w);
+        } else if default_brute {
+            c.arg("?a?a?a?a?a?a");
+        }
+        c.arg("--status").arg("--status-json").arg("--status-timer=5").arg("--quiet");
+        c.arg("--separator").arg(format!("{}", HASHCAT_SEPARATOR));
+        if let Some(secs) = args.stage_timeout {
+            c.arg(format!("--runtime={}", secs.max(1)));
+        }
+        apply_hashcat_optimizations(&mut c, hw);
+        for a in &args.passthrough {
+            c.arg(a);
+        }
+        (c, true)
+    } else {
+        let mut c = Command::new("john");
+        if let Some(fmt) = &job.jtr_format {
+            c.arg(format!("--format={}", fmt));
+        }
+        c.arg("--progress-every=5");
+        if let Some(w) = resolved_wordlist {
+            c.arg(format!("--wordlist={}", w.display()));
+        }
+        if let Some(secs) = args.stage_timeout {
+            c.arg(format!("--max-run-time={}", secs.max(1)));
+        }
+        for a in &args.passthrough {
+            c.arg(a);
+        }
+        c.arg(&job.hash_file_path);
+        (c, false)
+    }
+}
 
 pub async fn run_orchestrator(args: &Args, state: Arc<Mutex<CrackState>>) {
     let num_jobs = state.lock().await.jobs.len();
@@ -771,42 +975,27 @@ pub async fn run_orchestrator(args: &Args, state: Arc<Mutex<CrackState>>) {
             }
         });
 
-        let (cmd, is_hashcat) = if let (true, Some(mode)) = (use_gpu, &job.hashcat_mode) {
-            let mut c = Command::new("hashcat");
-            c.arg("-m").arg(mode);
-            if let Some(a) = &args.attack_mode {
-                c.arg("-a").arg(a);
-            } else if resolved_wordlist.is_some() {
-                c.arg("-a").arg("0");
-            } else {
-                c.arg("-a").arg("3");
-                c.arg("?a?a?a?a?a?a");
-            }
-            c.arg(&job.hash_file_path);
-            if let Some(w) = &resolved_wordlist {
-                c.arg(w);
-            }
-            c.arg("--status").arg("--status-json").arg("--status-timer=5").arg("--quiet");
-            c.arg("--separator").arg(format!("{}", HASHCAT_SEPARATOR));
-            apply_hashcat_optimizations(&mut c, &hw);
-            for a in &args.passthrough {
-                c.arg(a);
-            }
-            (c, true)
+        let (mut cmd, is_hashcat) =
+            build_standard_command(args, &job, resolved_wordlist.as_ref(), use_gpu, &hw);
+
+        // Wire native engine checkpointing / mid-attack restore when a named session is active
+        let ckpt_base = if let Some(ref sn) = args.session {
+            let base = checkpoint_base_path(sn, job.id, None);
+            let key = format!("crackng_{}_j{}", sn, job.id);
+            let (new_cmd, restored) =
+                apply_checkpoint_or_restore(cmd, is_hashcat, &base, &key, args.stage_timeout);
+            cmd = new_cmd;
+            Some((base, restored))
         } else {
-            let mut c = Command::new("john");
-            if let Some(fmt) = &job.jtr_format {
-                c.arg(format!("--format={}", fmt));
-            }
-            if let Some(w) = &resolved_wordlist {
-                c.arg(format!("--wordlist={}", w.display()));
-            }
-            for a in &args.passthrough {
-                c.arg(a);
-            }
-            c.arg(&job.hash_file_path);
-            (c, false)
+            None
         };
+        if let Some((_, true)) = ckpt_base {
+            let mut s = state.lock().await;
+            s.push_log(format!(
+                "[*] Restoring mid-attack checkpoint for job {} ({})",
+                i + 1, job.algo_name
+            ));
+        }
 
         let success = run_child(
             cmd,
@@ -819,6 +1008,17 @@ pub async fn run_orchestrator(args: &Args, state: Arc<Mutex<CrackState>>) {
         .await;
 
         if let Some(exit_code) = success {
+            // Remove checkpoint files when attack completes cleanly (cracked or exhausted)
+            if let Some((ref base, _)) = ckpt_base {
+                let completed_cleanly = if is_hashcat {
+                    exit_code == 0 || exit_code == 1
+                } else {
+                    exit_code == 0
+                };
+                if completed_cleanly {
+                    cleanup_checkpoint(base);
+                }
+            }
             let mut s = state.lock().await;
             // Harvest JtR results via --show (JtR doesn't emit hash:password in real-time)
             if !is_hashcat {
@@ -831,10 +1031,11 @@ pub async fn run_orchestrator(args: &Args, state: Arc<Mutex<CrackState>>) {
                 );
             }
             s.jobs[i].status = if is_hashcat {
-                // Hashcat exit codes: 0=cracked, 1=exhausted, 2=aborted, other=error
+                // Hashcat exit codes: 0=cracked, 1=exhausted, 2=aborted, 4=runtime limit, other=error
                 match exit_code {
                     0 => "Complete".to_string(),
                     1 => "Exhausted".to_string(),
+                    4 => "Timeout".to_string(),
                     _ => format!("Failed (exit {})", exit_code),
                 }
             } else {
@@ -907,6 +1108,29 @@ pub async fn run_cascade_orchestrator(
             stage_idx
         ));
     }
+    // Track adaptive base-word seeds & temp files so they are cleaned up on cascade exit
+    let mut tried_seed_words: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut _adaptive_wordlists: Vec<tempfile::TempPath> = Vec::new();
+    let adaptive_rule: Option<std::path::PathBuf> = {
+        let rules = crate::wordlist::find_rules();
+        rules
+            .iter()
+            .find(|r| {
+                r.file_name()
+                    .map(|f| f == "best64.rule" || f == "OneRuleToRuleThemAll.rule" || f == "toggles1.rule")
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .or_else(|| {
+                // On CPU/JtR, pass a marker so build_stage_attacks enables `--rules=Wordlist`
+                if !use_gpu {
+                    Some(std::path::PathBuf::from("Wordlist"))
+                } else {
+                    None
+                }
+            })
+    };
+
     while stage_idx < config.stages.len() {
         // Early exit: check if all non-skipped jobs are done before entering next stage
         let (all_done, any_cracked) = {
@@ -1057,8 +1281,8 @@ pub async fn run_cascade_orchestrator(
                             let (hash_part, plain_part) = if sep == HASHCAT_SEPARATOR {
                                 let parts: Vec<&str> = line.splitn(2, sep).collect();
                                 if parts.len() == 2 { (parts[0], parts[1]) } else { continue }
-                            } else if let Some(pos) = line.rfind(sep) {
-                                (&line[..pos], &line[pos + 1..])
+                            } else if let Some(pair) = crate::potfile::split_hash_and_plaintext(line) {
+                                pair
                             } else {
                                 continue
                             };
@@ -1068,6 +1292,7 @@ pub async fn run_cascade_orchestrator(
                                     plaintext: plain_part.to_string(),
                                     algo: algo_name.clone(),
                                     timestamp: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                                    ..Default::default()
                                 };
                                 if s.insert_recovered(record) {
                                     s.jobs[i].cracked += 1;
@@ -1097,9 +1322,15 @@ pub async fn run_cascade_orchestrator(
             continue;
         }
 
+        let stage_started = std::time::Instant::now();
         let mut stage_skipped = false;
         for i in 0..num_jobs {
-            // Check if user requested stage skip
+            // Check if user requested stage skip or stage timeout elapsed
+            if let Some(limit) = args.stage_timeout {
+                if stage_started.elapsed().as_secs() >= limit {
+                    break;
+                }
+            }
             {
                 let s = state.lock().await;
                 if s.skip_stage_requested {
@@ -1107,6 +1338,10 @@ pub async fn run_cascade_orchestrator(
                     break;
                 }
             }
+
+            let remaining_budget = args.stage_timeout.map(|limit| {
+                limit.saturating_sub(stage_started.elapsed().as_secs()).max(1)
+            });
 
             // Single lock: check skip conditions + build attacks + get algo_name
             let (attacks, algo_name) = {
@@ -1117,7 +1352,7 @@ pub async fn run_cascade_orchestrator(
                     continue;
                 }
                 let job = &s.jobs[i];
-                let a = build_stage_attacks(job, &stage, use_gpu, &hw);
+                let a = build_stage_attacks(job, &stage, use_gpu, &hw, remaining_budget);
                 let name = job.algo_name.clone();
                 // Accumulate total attack count for this stage across all jobs
                 s.stage_attack_progress.1 += a.len();
@@ -1125,6 +1360,11 @@ pub async fn run_cascade_orchestrator(
             };
 
             for (mut cmd, is_hashcat, attack_label) in attacks {
+                if let Some(limit) = args.stage_timeout {
+                    if stage_started.elapsed().as_secs() >= limit {
+                        break;
+                    }
+                }
                 // Wait if paused, check skip/quit before each attack
                 wait_if_paused(&state).await;
                 {
@@ -1188,6 +1428,10 @@ pub async fn run_cascade_orchestrator(
                                     "[*] Attack '{}' exhausted for job {}",
                                     attack_label, i + 1
                                 )),
+                                4 => s.push_log(format!(
+                                    "[*] Attack '{}' reached stage timeout for job {}",
+                                    attack_label, i + 1
+                                )),
                                 _ => s.push_log(format!(
                                     "[!] Attack '{}' failed (exit {}) for job {}",
                                     attack_label, exit_code, i + 1
@@ -1228,39 +1472,85 @@ pub async fn run_cascade_orchestrator(
             s.skip_stage_requested = false;
         }
 
-        // --- Live Adaptive Cascade: inject dynamic masks between stages ---
-        // Collect plaintexts under lock, then release before CPU-bound analysis
-        let plaintexts = {
+        // --- Live Adaptive Cascade: inject targeted base-word wordlist + dynamic masks ---
+        // Collect plaintexts and account tokens under lock, then release before CPU-bound analysis
+        let (plaintexts, account_tokens) = {
             let s = state.lock().await;
-            s.recovered.iter().map(|r| r.plaintext.clone()).collect::<Vec<_>>()
+            let pts = s.recovered.iter().map(|r| r.plaintext.clone()).collect::<Vec<_>>();
+            let accts = s
+                .hash_accounts
+                .values()
+                .flat_map(|v| v.iter().cloned())
+                .collect::<Vec<_>>();
+            (pts, accts)
         };
+
+        let mut plan_updated = false;
+
+        // 1) Targeted base-word + account-name seed wordlist with fast rules
+        if !plaintexts.is_empty() || !account_tokens.is_empty() {
+            let all_seeds = generate_targeted_seed_words(&plaintexts, &account_tokens);
+            let new_seeds: Vec<String> = all_seeds
+                .into_iter()
+                .filter(|w| tried_seed_words.insert(w.clone()))
+                .collect();
+            if !new_seeds.is_empty() {
+                if let Ok(mut tmp) = tempfile::NamedTempFile::new() {
+                    use std::io::Write as _;
+                    let mut ok = true;
+                    for w in &new_seeds {
+                        if writeln!(tmp, "{}", w).is_err() {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        let tp = tmp.into_temp_path();
+                        let path = tp.to_path_buf();
+                        _adaptive_wordlists.push(tp);
+                        inject_targeted_wordlist(&mut config, path, adaptive_rule.clone(), stage_idx);
+                        plan_updated = true;
+                        let mut s = state.lock().await;
+                        s.push_log(format!(
+                            "[+] Adaptive cascade: injected targeted wordlist ({} base/account seeds) + rules",
+                            new_seeds.len()
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 2) Dynamic character-class masks from cracked passwords
         if !plaintexts.is_empty() {
             let dynamic_masks = analyze_cracked_passwords(&plaintexts);
             if !dynamic_masks.is_empty() {
                 let new_count = dynamic_masks.len();
                 inject_dynamic_masks(&mut config, dynamic_masks, stage_idx);
+                plan_updated = true;
                 let mut s = state.lock().await;
                 s.push_log(format!(
                     "[+] Adaptive cascade: injected {} dynamic mask patterns from cracked passwords",
                     new_count
                 ));
-                // Rebuild cascade plan to reflect injected stages in Strategy tab
-                s.cascade_plan = config
-                    .stages
-                    .iter()
-                    .enumerate()
-                    .map(|(i, stage)| format!("Stage {}: {}", i + 1, describe_stage(stage)))
-                    .collect();
-                // Update cascade_stage total to match new stage count
-                if let Some(ref mut cs) = s.cascade_stage {
-                    let current_label = describe_stage(&config.stages[stage_idx]);
-                    *cs = format!(
-                        "Stage {}/{}: {}",
-                        stage_idx + 1,
-                        config.stages.len(),
-                        current_label
-                    );
-                }
+            }
+        }
+
+        if plan_updated {
+            let mut s = state.lock().await;
+            s.cascade_plan = config
+                .stages
+                .iter()
+                .enumerate()
+                .map(|(i, stage)| format!("Stage {}: {}", i + 1, describe_stage(stage)))
+                .collect();
+            if let Some(ref mut cs) = s.cascade_stage {
+                let current_label = describe_stage(&config.stages[stage_idx]);
+                *cs = format!(
+                    "Stage {}/{}: {}",
+                    stage_idx + 1,
+                    config.stages.len(),
+                    current_label
+                );
             }
         }
 
@@ -1352,6 +1642,7 @@ fn build_stage_attacks(
     stage: &CascadeStage,
     use_gpu: bool,
     hw: &HardwareProfile,
+    stage_timeout: Option<u64>,
 ) -> Vec<(Command, bool, String)> {
     let mut attacks = Vec::new();
 
@@ -1389,6 +1680,9 @@ fn build_stage_attacks(
                 }
                 c.arg("--status").arg("--status-json").arg("--status-timer=5").arg("--quiet");
                 c.arg("--separator").arg(format!("{}", HASHCAT_SEPARATOR));
+                if let Some(secs) = stage_timeout {
+                    c.arg(format!("--runtime={}", secs.max(1)));
+                }
                 apply_hashcat_optimizations(&mut c, hw);
                 let label = if skip_rules {
                     "Wordlist (no rules, slow hash)".to_string()
@@ -1399,11 +1693,15 @@ fn build_stage_attacks(
             } else if let Some(fmt) = jtr_format {
                 let mut c = Command::new("john");
                 c.arg(format!("--format={}", fmt));
+                c.arg("--progress-every=5");
                 c.arg(format!("--wordlist={}", wordlist.display()));
                 // JtR --rules expects a section name (e.g. --rules=Wordlist), not a file path.
                 // Hashcat .rule files are incompatible with JtR, so we use JtR's built-in rules.
                 if !skip_rules && rules.is_some() {
                     c.arg("--rules=Wordlist");
+                }
+                if let Some(secs) = stage_timeout {
+                    c.arg(format!("--max-run-time={}", secs.max(1)));
                 }
                 c.arg(&job.hash_file_path);
                 let label = if skip_rules {
@@ -1417,9 +1715,10 @@ fn build_stage_attacks(
             }
         }
         CascadeStage::MaskAttack { masks } => {
+            // For slow hashes, limit mask count to avoid days-long runs
+            let effective_masks = if slow { &masks[..masks.len().min(3)] } else { masks };
+            let per_mask_timeout = stage_timeout.map(|secs| (secs / effective_masks.len().max(1) as u64).max(1));
             if let (true, Some(mode)) = (use_gpu, hashcat_mode) {
-                // For slow hashes, limit mask count to avoid days-long runs
-                let effective_masks = if slow { &masks[..masks.len().min(3)] } else { masks };
                 for mask in effective_masks {
                     let mut c = Command::new("hashcat");
                     c.arg("-m").arg(mode);
@@ -1428,8 +1727,24 @@ fn build_stage_attacks(
                     c.arg(mask);
                     c.arg("--status").arg("--status-json").arg("--status-timer=5").arg("--quiet");
                     c.arg("--separator").arg(format!("{}", HASHCAT_SEPARATOR));
+                    if let Some(secs) = per_mask_timeout {
+                        c.arg(format!("--runtime={}", secs));
+                    }
                     apply_hashcat_optimizations(&mut c, hw);
                     attacks.push((c, true, format!("Mask: {}", mask)));
+                }
+            } else if let Some(fmt) = jtr_format {
+                // JtR natively supports hashcat-style masks (?u, ?l, ?d, ?s, ?a) via --mask=
+                for mask in effective_masks {
+                    let mut c = Command::new("john");
+                    c.arg(format!("--format={}", fmt));
+                    c.arg("--progress-every=5");
+                    c.arg(format!("--mask={}", mask));
+                    if let Some(secs) = per_mask_timeout {
+                        c.arg(format!("--max-run-time={}", secs));
+                    }
+                    c.arg(&job.hash_file_path);
+                    attacks.push((c, false, format!("Mask: {} (JtR)", mask)));
                 }
             }
         }
@@ -1453,14 +1768,21 @@ fn build_stage_attacks(
                 c.arg(format!("--increment-max={}", effective_max));
                 c.arg("--status").arg("--status-json").arg("--status-timer=5").arg("--quiet");
                 c.arg("--separator").arg(format!("{}", HASHCAT_SEPARATOR));
+                if let Some(secs) = stage_timeout {
+                    c.arg(format!("--runtime={}", secs.max(1)));
+                }
                 apply_hashcat_optimizations(&mut c, hw);
                 attacks.push((c, true, format!("Brute {}-{}", min_len, effective_max)));
             } else if let Some(fmt) = jtr_format {
                 let mut c = Command::new("john");
                 c.arg(format!("--format={}", fmt));
+                c.arg("--progress-every=5");
                 c.arg("--incremental");
                 c.arg(format!("--min-length={}", min_len));
                 c.arg(format!("--max-length={}", effective_max));
+                if let Some(secs) = stage_timeout {
+                    c.arg(format!("--max-run-time={}", secs.max(1)));
+                }
                 c.arg(&job.hash_file_path);
                 attacks.push((c, false, "Incremental (JtR)".to_string()));
             }
@@ -1468,4 +1790,191 @@ fn build_stage_attacks(
     }
 
     attacks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::Job;
+    use clap::Parser;
+
+    fn sample_job() -> Job {
+        Job {
+            id: 0,
+            algo_name: "MD5".into(),
+            hashcat_mode: Some("0".into()),
+            jtr_format: Some("raw-md5".into()),
+            hash_file_path: "/tmp/test.hashes".into(),
+            total_hashes: 1,
+            status: "Pending".into(),
+            speed: "-".into(),
+            eta: "-".into(),
+            eta_seconds: 0,
+            cracked: 0,
+            engine_used: "Pending".into(),
+        }
+    }
+
+    #[test]
+    fn test_hashcat_brute_force_arg_order() {
+        let args = Args::parse_from(["crack-ng", "/tmp/test.hashes"]);
+        let job = sample_job();
+        let hw = HardwareProfile {
+            has_gpu: true,
+            gpu_name: "Test GPU".into(),
+            gpu_memory_mb: 12000,
+            workload_profile: 4,
+            use_optimized_kernels: true,
+        };
+        let (cmd, is_hc) = build_standard_command(&args, &job, None, true, &hw);
+        assert!(is_hc);
+        let argv: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        let hash_pos = argv.iter().position(|a| a == "/tmp/test.hashes").unwrap();
+        let mask_pos = argv.iter().position(|a| a == "?a?a?a?a?a?a").unwrap();
+        assert!(
+            hash_pos < mask_pos,
+            "Hashcat requires hashfile before mask; got {:?}",
+            argv
+        );
+    }
+
+    #[test]
+    fn test_cascade_mask_attack_supports_cpu_jtr() {
+        let job = sample_job();
+        let hw = HardwareProfile {
+            has_gpu: false,
+            gpu_name: String::new(),
+            gpu_memory_mb: 0,
+            workload_profile: 2,
+            use_optimized_kernels: false,
+        };
+        let stage = CascadeStage::MaskAttack {
+            masks: vec!["?d?d?d?d".into(), "?l?l?l?l".into()],
+        };
+        let attacks = build_stage_attacks(&job, &stage, false, &hw, Some(10));
+        assert_eq!(attacks.len(), 2);
+        assert!(!attacks[0].1); // is_hashcat == false (JtR)
+        let argv: Vec<String> = attacks[0]
+            .0
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert!(argv.contains(&"--format=raw-md5".to_string()));
+        assert!(argv.contains(&"--mask=?d?d?d?d".to_string()));
+        assert!(argv.contains(&"--max-run-time=5".to_string()));
+    }
+
+    #[test]
+    fn test_parse_hashcat_status_json_no_temp_accumulation() {
+        let mut st = CrackState::default();
+        st.jobs.push(sample_job());
+
+        let tick1 = r#"{"status":3,"progress":[500,1000],"devices":[{"speed":0,"temp":65}]}"#;
+        parse_hashcat_status_json(&mut st, tick1, 0);
+        parse_hashcat_status_json(&mut st, tick1, 0);
+        assert_eq!(st.jobs[0].speed, "- [65C]");
+
+        let tick2 = r#"{"status":3,"progress":[500,1000],"devices":[{"speed":1000000,"temp":70},{"speed":500000,"temp":68}]}"#;
+        parse_hashcat_status_json(&mut st, tick2, 0);
+        assert_eq!(st.jobs[0].speed, "1.5 MH/s [70C]");
+        assert_eq!(st.jobs[0].eta, "<1s");
+    }
+
+    #[test]
+    fn test_parse_hashcat_devices_multi_vendor() {
+        let amd_opencl = "\
+OpenCL Info:
+============
+Platform ID #1
+  Backend Device ID #1
+    Type...........: CPU
+    Name...........: AMD Ryzen 9 7950X
+    Memory.Total...: 65536 MB
+  Backend Device ID #2
+    Type...........: GPU
+    Name...........: AMD Radeon RX 7900 XTX
+    Memory.Total...: 24576 MB (limited to 8192 MB)
+";
+        assert_eq!(
+            parse_hashcat_devices(amd_opencl),
+            Some(("AMD Radeon RX 7900 XTX".to_string(), 24576))
+        );
+
+        let apple_metal = "\
+Metal Info:
+===========
+Backend Device ID #1
+  Type...........: GPU
+  Name...........: Apple M3 Max
+  Memory.Total...: 36864 MB
+";
+        assert_eq!(
+            parse_hashcat_devices(apple_metal),
+            Some(("Apple M3 Max".to_string(), 36864))
+        );
+
+        let cpu_only = "\
+OpenCL Info:
+============
+Backend Device ID #1
+  Type...........: CPU
+  Name...........: Intel Core i9
+  Memory.Total...: 32768 MB
+";
+        assert_eq!(parse_hashcat_devices(cpu_only), None);
+        assert_eq!(parse_hashcat_devices("CL_PLATFORM_NOT_FOUND_KHR"), None);
+    }
+
+    #[test]
+    fn test_parse_jtr_status_line_updates_speed_and_eta() {
+        let mut st = CrackState::default();
+        st.jobs.push(sample_job());
+
+        let line1 = "0g 0:00:00:05 12.34% (ETA: 00:00:35) 0g/s 1234Kp/s 1234Kc/s 1234KC/s pass1..pass2";
+        assert!(parse_jtr_status_line(&mut st, line1, 0));
+        assert_eq!(st.jobs[0].speed, "1234Kp/s (12.34%)");
+        assert_eq!(st.jobs[0].eta, "00:00:35");
+
+        let line2 = "1g 0:00:00:10 0.1000g/s 4560p/s 4560c/s 4560C/s foo..bar";
+        assert!(parse_jtr_status_line(&mut st, line2, 0));
+        assert_eq!(st.jobs[0].speed, "4560p/s");
+
+        assert!(!parse_jtr_status_line(&mut st, "Loaded 1 password hash (Raw-MD5)", 0));
+    }
+
+    #[test]
+    fn test_checkpoint_session_vs_restore_for_jtr() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ckpt = dir.path().join("job_0");
+
+        // Before .rec exists -> attaches --session=<ckpt>
+        let cmd1 = Command::new("john");
+        let (c1, restored1) = apply_checkpoint_or_restore(cmd1, false, &ckpt, "k", Some(30));
+        assert!(!restored1);
+        let args1: Vec<String> = c1
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert!(args1.iter().any(|a| a.starts_with("--session=")));
+
+        // Once .rec exists -> switches to --restore=<ckpt> + --progress-every=5 + --max-run-time=30
+        std::fs::write(ckpt.with_extension("rec"), "dummy").unwrap();
+        let cmd2 = Command::new("john");
+        let (c2, restored2) = apply_checkpoint_or_restore(cmd2, false, &ckpt, "k", Some(30));
+        assert!(restored2);
+        let args2: Vec<String> = c2
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert!(args2.iter().any(|a| a.starts_with("--restore=")));
+        assert!(args2.contains(&"--progress-every=5".to_string()));
+        assert!(args2.contains(&"--max-run-time=30".to_string()));
+    }
 }

@@ -2,7 +2,7 @@ use clap::Parser;
 use lazy_static::lazy_static;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
 #[derive(Parser, Debug, Clone)]
@@ -101,6 +101,10 @@ pub struct Args {
     #[arg(long, help_heading = "Attack")]
     pub cascade: bool,
 
+    /// Maximum runtime in seconds per attack / cascade stage (Hashcat --runtime / JtR --max-run-time)
+    #[arg(long, value_name = "SECS", help_heading = "Attack")]
+    pub stage_timeout: Option<u64>,
+
     /// Input format hint: auto, ntds, shadow, kerberoast, asrep, responder
     #[arg(long, default_value = "auto", help_heading = "Input")]
     pub format: String,
@@ -186,6 +190,7 @@ lazy_static! {
         HashSignature { name: "phpass (WordPress/Joomla)", regex: Regex::new(r"^\$[PH]\$[./0-9A-Za-z]{31}$").unwrap(), hashcat_mode: Some("400"), jtr_format: Some("phpass") },
         HashSignature { name: "Apache APR1", regex: Regex::new(r"^\$apr1\$[a-zA-Z0-9./]+\$[a-zA-Z0-9./]{22}$").unwrap(), hashcat_mode: Some("1600"), jtr_format: Some("md5apr1") },
         HashSignature { name: "Django PBKDF2-SHA256", regex: Regex::new(r"^pbkdf2_sha256\$\d+\$[a-zA-Z0-9+/=]+\$[a-zA-Z0-9+/=]+$").unwrap(), hashcat_mode: Some("10000"), jtr_format: Some("PBKDF2-HMAC-SHA256") },
+        HashSignature { name: "PBKDF2-SHA256 (Passlib)", regex: Regex::new(r"^\$pbkdf2-sha256\$\d+\$[a-zA-Z0-9./+]+\$[a-zA-Z0-9./+]+$").unwrap(), hashcat_mode: None, jtr_format: Some("PBKDF2-HMAC-SHA256") },
         HashSignature { name: "EPiServer", regex: Regex::new(r"^\$episerver\$").unwrap(), hashcat_mode: Some("141"), jtr_format: None },
 
         // === Cisco ===
@@ -203,8 +208,9 @@ lazy_static! {
         // === LDAP (longer prefixes first to avoid partial matches) ===
         HashSignature { name: "LDAP SSHA512", regex: Regex::new(r"(?i)^\{SSHA512\}[a-zA-Z0-9+/=]+$").unwrap(), hashcat_mode: Some("1711"), jtr_format: Some("ssha512") },
         HashSignature { name: "LDAP SSHA256", regex: Regex::new(r"(?i)^\{SSHA256\}[a-zA-Z0-9+/=]+$").unwrap(), hashcat_mode: Some("1411"), jtr_format: Some("ssha256") },
-        HashSignature { name: "LDAP SHA512", regex: Regex::new(r"(?i)^\{SHA512\}[a-zA-Z0-9+/=]+$").unwrap(), hashcat_mode: Some("1700"), jtr_format: Some("raw-sha512") },
-        HashSignature { name: "LDAP SHA256", regex: Regex::new(r"(?i)^\{SHA256\}[a-zA-Z0-9+/=]+$").unwrap(), hashcat_mode: Some("1400"), jtr_format: Some("raw-sha256") },
+        // Unsalted {SHA512}/{SHA256} base64 LDAP hashes are not directly accepted by raw-hex modes 1700/1400.
+        HashSignature { name: "LDAP SHA512", regex: Regex::new(r"(?i)^\{SHA512\}[a-zA-Z0-9+/=]+$").unwrap(), hashcat_mode: None, jtr_format: None },
+        HashSignature { name: "LDAP SHA256", regex: Regex::new(r"(?i)^\{SHA256\}[a-zA-Z0-9+/=]+$").unwrap(), hashcat_mode: None, jtr_format: None },
         HashSignature { name: "LDAP SSHA", regex: Regex::new(r"(?i)^\{SSHA\}[a-zA-Z0-9+/=]+$").unwrap(), hashcat_mode: Some("111"), jtr_format: Some("nsldaps") },
         HashSignature { name: "LDAP SHA", regex: Regex::new(r"(?i)^\{SHA\}[a-zA-Z0-9+/=]+$").unwrap(), hashcat_mode: Some("101"), jtr_format: Some("nsldap") },
 
@@ -322,7 +328,7 @@ pub struct CrackState {
     /// last_completion_epoch is used to compute per-attack average without clock drift.
     #[serde(skip)]
     pub stage_attack_progress: (usize, usize, i64),
-    /// User requested skipping the current cascade stage via 'N' keybind.
+    /// User requested skipping the current cascade stage via 'S' keybind.
     #[serde(skip)]
     pub skip_stage_requested: bool,
     /// PID of the active child process (hashcat/john). Used to kill on quit.
@@ -343,14 +349,52 @@ pub struct CrackState {
     /// Whether search input mode is active
     #[serde(skip)]
     pub search_active: bool,
+    /// Map of normalized hash -> associated account identifiers ("DOMAIN\\user" or "user")
+    /// collected from structured input formats (secretsdump, shadow, kerberoast, responder).
+    #[serde(default)]
+    pub hash_accounts: HashMap<String, Vec<String>>,
     /// Cached report text and the recovered count when it was generated
     #[serde(skip)]
     pub cached_report_text: Option<(usize, String)>,
 }
 
 impl CrackState {
-    /// Insert a recovered hash if not already seen. Returns true if inserted.
-    pub fn insert_recovered(&mut self, record: ExportRecord) -> bool {
+    fn normalize_hash_key(hash: &str) -> String {
+        if hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            hash.to_lowercase()
+        } else {
+            hash.to_string()
+        }
+    }
+
+    /// Associate a parsed account ("DOMAIN\\user" or "user") with a hash.
+    pub fn register_account(&mut self, hash: &str, account: String) {
+        if hash.is_empty() || account.is_empty() {
+            return;
+        }
+        let key = Self::normalize_hash_key(hash);
+        let entry = self.hash_accounts.entry(key).or_default();
+        if !entry.contains(&account) {
+            entry.push(account);
+        }
+    }
+
+    /// Look up all accounts associated with a hash.
+    pub fn lookup_accounts(&self, hash: &str) -> Vec<String> {
+        let key = Self::normalize_hash_key(hash);
+        self.hash_accounts
+            .get(&key)
+            .or_else(|| self.hash_accounts.get(hash))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Insert a recovered hash if not already seen. Automatically attaches any known
+    /// account associations from `hash_accounts`. Returns true if inserted.
+    pub fn insert_recovered(&mut self, mut record: ExportRecord) -> bool {
+        if record.accounts.is_empty() {
+            record.accounts = self.lookup_accounts(&record.hash);
+        }
         let key = (record.hash.clone(), record.plaintext.clone());
         if self.recovered_set.insert(key) {
             self.recovered.push(record);
@@ -377,10 +421,156 @@ impl CrackState {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Default)]
 pub struct ExportRecord {
     pub hash: String,
     pub plaintext: String,
     pub algo: String,
     pub timestamp: String,
+    #[serde(default)]
+    pub accounts: Vec<String>,
+}
+
+/// Returns true if `algo_name` is a generic fixed-length hex signature whose
+/// algorithm is ambiguous (e.g., 32-char hex could be MD5, NTLM, MD4, LM).
+/// When `-m <mode>` is passed, ambiguous hex hashes are overridden by `-m`.
+pub fn is_ambiguous_hex_algo(algo_name: &str) -> bool {
+    matches!(
+        algo_name,
+        "MD5" | "SHA-1" | "SHA-256" | "SHA-384" | "SHA-512"
+    )
+}
+
+/// Resolve a user-specified Hashcat mode number (`-m <mode>`) to a human-readable
+/// algorithm name and matching John the Ripper format (if known).
+pub fn resolve_mode_override(mode: &str) -> (String, Option<String>) {
+    match mode {
+        "1000" => ("NTLM (Mode 1000)".to_string(), Some("nt".to_string())),
+        "900" => ("MD4 (Mode 900)".to_string(), Some("raw-md4".to_string())),
+        "3000" => ("LM (Mode 3000)".to_string(), Some("lm".to_string())),
+        "1100" => ("Domain Cached Credentials v1 (Mode 1100)".to_string(), Some("mscash".to_string())),
+        "17400" => ("SHA3-256 (Mode 17400)".to_string(), Some("raw-sha3".to_string())),
+        "17500" => ("SHA3-384 (Mode 17500)".to_string(), Some("raw-sha3".to_string())),
+        "17600" => ("SHA3-512 (Mode 17600)".to_string(), Some("raw-sha3".to_string())),
+        "6100" => ("Whirlpool (Mode 6100)".to_string(), Some("whirlpool".to_string())),
+        "6000" => ("RIPEMD-160 (Mode 6000)".to_string(), Some("ripemd-160".to_string())),
+        "200" => ("MySQL 3.2.3 (Mode 200)".to_string(), Some("mysql".to_string())),
+        _ => {
+            if let Some(sig) = SIGNATURES.iter().find(|s| s.hashcat_mode == Some(mode)) {
+                (
+                    format!("{} (Mode {})", sig.name, mode),
+                    sig.jtr_format.map(|f| f.to_string()),
+                )
+            } else {
+                (format!("Mode {}", mode), None)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_all_signatures_match_representative_samples() {
+        let samples: Vec<(&str, String)> = vec![
+            ("Bcrypt ($2*)", "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy".into()),
+            ("Linux SHA-512 crypt", format!("$6$saltsalt${}", "a".repeat(86))),
+            ("Linux SHA-256 crypt", format!("$5$saltsalt${}", "a".repeat(43))),
+            ("Linux yescrypt", "$y$j9T$saltsalt$hashhash".into()),
+            ("Argon2id", "$argon2id$v=19$m=65536,t=3,p=4$c2FsdA$aGFzaA".into()),
+            ("Argon2i", "$argon2i$v=19$m=65536,t=3,p=4$c2FsdA$aGFzaA".into()),
+            ("Argon2d", "$argon2d$v=19$m=65536,t=3,p=4$c2FsdA$aGFzaA".into()),
+            ("scrypt ($7$)", "$7$C6..../....$saltsalt$hashhash".into()),
+            ("phpass (WordPress/Joomla)", format!("$P${}", "B".repeat(31))),
+            ("Apache APR1", format!("$apr1$salt1234${}", "a".repeat(22))),
+            ("Django PBKDF2-SHA256", "pbkdf2_sha256$260000$saltsalt$aGFzaA==".into()),
+            ("PBKDF2-SHA256 (Passlib)", "$pbkdf2-sha256$1000$lZ02zP/1Xl0$P6H/fC".into()),
+            ("EPiServer", "$episerver$*0*aGFzaA==*c2FsdA==".into()),
+            ("Cisco IOS Type 5", format!("$1$abcd${}", "a".repeat(22))),
+            ("Cisco Type 8 (PBKDF2-SHA256)", "$8$salt1234$hash5678".into()),
+            ("Cisco Type 9 (scrypt)", "$9$salt1234$hash5678".into()),
+            ("MD5 Crypt", format!("$1$longsalt${}", "a".repeat(22))),
+            ("Kerberos 5 TGS-REP", "$krb5tgs$23$*user$DOMAIN$spn*$abcdef123456".into()),
+            ("Kerberos 5 AS-REP", "$krb5asrep$23$user@DOMAIN:abcdef123456".into()),
+            ("Kerberos 5 Pre-Auth etype 23", "$krb5pa$23$user$DOMAIN$salt$abcdef".into()),
+            ("Domain Cached Credentials 2", format!("$DCC2$10240#admin#{}", "a".repeat(32))),
+            ("LDAP SSHA512", "{SSHA512}YWJjZGVmZ2g=".into()),
+            ("LDAP SSHA256", "{SSHA256}YWJjZGVmZ2g=".into()),
+            ("LDAP SHA512", "{SHA512}YWJjZGVmZ2g=".into()),
+            ("LDAP SHA256", "{SHA256}YWJjZGVmZ2g=".into()),
+            ("LDAP SSHA", "{SSHA}YWJjZGVmZ2g=".into()),
+            ("LDAP SHA", "{SHA}YWJjZGVmZ2g=".into()),
+            ("GRUB PBKDF2-SHA512", "grub.pbkdf2.sha512.10000.deadbeef.cafebabe".into()),
+            ("Bitcoin/Litecoin wallet", "$bitcoin$64$abcdef$16$1234$25000$2$00$2$00".into()),
+            ("Blockchain.info wallet", "$blockchain$v2$10$abcdef".into()),
+            ("Ethereum wallet", "$ethereum$p*262144*8*1*abcdef".into()),
+            ("RAR3", "$RAR3$*0*abcdef*123456".into()),
+            ("RAR5", "$RAR5$16$abcdef$15$1234$8$5678".into()),
+            ("7-Zip", "$7z$0$19$0$$16$abcdef".into()),
+            ("KeePass", "$keepass$*2*6000*0*abcdef".into()),
+            ("WinZip ($zip2$)", "$zip2$*0*3*0*abcdef*$/zip2$".into()),
+            ("PKZIP", "$pkzip2$1*2*2*0*abcdef*$/pkzip2$".into()),
+            ("PDF", "$pdf$4*4*128*-4*1*16*abcdef".into()),
+            ("MS Office 2013+", "$office$*2013*100000*256*16*abcdef".into()),
+            ("MS Office 2010", "$office$*2010*100000*128*16*abcdef".into()),
+            ("MS Office 2007", "$office$*2007*20*128*16*abcdef".into()),
+            ("MS Office 97-2003", "$oldoffice$1*abcdef*123456".into()),
+            ("BitLocker", "$bitlocker$0$16$abcdef$1048576$12$1234$60$5678".into()),
+            ("FileVault 2", "$fvde$1$16$abcdef$41000$123456".into()),
+            ("TrueCrypt", "$truecrypt$abcdef".into()),
+            ("VeraCrypt", "$veracrypt$abcdef".into()),
+            ("LUKS", "$luks$1$sha256$aes$cbc-essiv:sha256$16$abcdef".into()),
+            ("GPG/PGP", "$gpg$*0*1*128*abcdef".into()),
+            ("Ansible Vault", "$ansible$0*0*abcdef*123456*7890ab".into()),
+            ("NTLM (LM:NT pair)", format!("{}:{}", "a".repeat(32), "b".repeat(32))),
+            ("NetNTLMv2", format!("user::CORP.LOCAL:{}:{}:{}", "a".repeat(16), "b".repeat(32), "c".repeat(64))),
+            ("NetNTLMv1", format!("user::CORP:{}:{}:{}", "a".repeat(48), "b".repeat(48), "c".repeat(16))),
+            ("WPA/WPA2 (hashcat 22000)", format!("WPA*02*{}*{}*{}*6d7977696669", "a".repeat(32), "b".repeat(12), "c".repeat(12))),
+            ("MSSQL 2012+", format!("0x0200{}", "a".repeat(136))),
+            ("MSSQL 2005", format!("0x0100{}", "a".repeat(88))),
+            ("MySQL 4.1+", format!("*{}", "a".repeat(40))),
+            ("Oracle 11g", format!("S:{}", "a".repeat(60))),
+            ("DES Crypt", "aaKNIEDOaueR6".into()),
+            ("SHA-512", "a".repeat(128)),
+            ("SHA-384", "a".repeat(96)),
+            ("SHA-256", "a".repeat(64)),
+            ("SHA-1", "a".repeat(40)),
+            ("MD5", "a".repeat(32)),
+        ];
+
+        assert_eq!(
+            samples.len(),
+            SIGNATURES.len(),
+            "Test matrix must cover every single signature in SIGNATURES"
+        );
+
+        for (expected_name, sample) in &samples {
+            let matched = SIGNATURES
+                .iter()
+                .find(|s| s.regex.is_match(sample))
+                .unwrap_or_else(|| panic!("No signature matched sample for {}", expected_name));
+            assert_eq!(
+                matched.name, *expected_name,
+                "Sample '{}' matched '{}' instead of '{}'",
+                sample, matched.name, expected_name
+            );
+        }
+    }
+
+    #[test]
+    fn test_resolve_mode_override() {
+        let (name, jtr) = resolve_mode_override("1000");
+        assert!(name.contains("NTLM"));
+        assert_eq!(jtr.as_deref(), Some("nt"));
+
+        let (name, jtr) = resolve_mode_override("17400");
+        assert!(name.contains("SHA3-256"));
+        assert_eq!(jtr.as_deref(), Some("raw-sha3"));
+
+        assert!(is_ambiguous_hex_algo("MD5"));
+        assert!(is_ambiguous_hex_algo("SHA-256"));
+        assert!(!is_ambiguous_hex_algo("Bcrypt ($2*)"));
+    }
 }
