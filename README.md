@@ -337,13 +337,26 @@ crack-ng hashes.txt wordlist.txt -m 1000
 
 This applies Hashcat mode 1000 (NTLM) and the corresponding JtR format (`nt`) to ambiguous generic hex hashes and unknown hashes while preserving unambiguous prefixed hashes (e.g. bcrypt, sha512crypt) in mixed files.
 
+### Rules, masks, and `--show`
+
+```bash
+# Apply a rule file (Hashcat .rule) or JtR rule section (--rules=Wordlist)
+crack-ng hashes.txt wordlist.txt --rules /usr/share/hashcat/rules/best64.rule
+
+# Engine-agnostic mask attack (translates to Hashcat -a 3 or JtR --mask=)
+crack-ng hashes.txt --mask '?u?l?l?l?l?d?d'
+
+# Instantly show already-cracked hashes from potfiles + saved sessions (no cracking)
+crack-ng --show hashes.txt --export cracked.csv --report audit.html
+```
+
 ### MCP server mode (AI agent integration)
 
 ```bash
 crack-ng --mcp-server
 ```
 
-Runs a JSON-RPC 2.0 Model Context Protocol (MCP) server over stdio exposing `crackng_identify`, `crackng_list_modes`, and `crackng_crack`.
+Runs a JSON-RPC 2.0 Model Context Protocol (MCP) server over stdio exposing `crackng_identify`, `crackng_list_modes`, `crackng_crack` (with optional `mode`, `format`, `rules`, `mask`, `cascade`, `stage_timeout`, `force_cpu`, `session`, `data_dir`, `timeout_secs`), and `crackng_db_dump`.
 
 ### Optional fleet integration
 

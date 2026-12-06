@@ -62,12 +62,13 @@ pub fn split_hash_and_plaintext(line: &str) -> Option<(&str, &str)> {
     }
 
     // LM:NT pair: <32hex>:<32hex>:<plaintext>
-    if line.len() > 66 && line.as_bytes()[32] == b':' && line.as_bytes()[65] == b':' {
-        if line[..32].chars().all(|c| c.is_ascii_hexdigit())
-            && line[33..65].chars().all(|c| c.is_ascii_hexdigit())
-        {
-            return Some((&line[..65], &line[66..]));
-        }
+    if line.len() > 66
+        && line.as_bytes()[32] == b':'
+        && line.as_bytes()[65] == b':'
+        && line[..32].chars().all(|c| c.is_ascii_hexdigit())
+        && line[33..65].chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return Some((&line[..65], &line[66..]));
     }
 
     // NetNTLMv1 / NetNTLMv2: user::domain:c:r:blob:<plaintext> (5 colons inside hash, 6th separates plaintext)

@@ -50,6 +50,7 @@ pub fn parse_hashcat_devices(output: &str) -> Option<(String, u64)> {
         if gpu_ok {
             if let Some(n) = name.take() {
                 let m = mem.take().unwrap_or(0);
+                #[allow(clippy::unnecessary_map_or)]
                 if best.as_ref().map_or(true, |(_, bm)| m >= *bm) {
                     *best = Some((n, m));
                 }
@@ -326,7 +327,7 @@ fn parse_hashcat_status_json(s: &mut CrackState, line: &str, job_idx: usize) {
             if prog.len() == 2 {
                 if let (Some(cur), Some(tot)) = (prog[0].as_u64(), prog[1].as_u64()) {
                     if tot > 0 && cur < tot {
-                        let remaining_secs = (tot - cur) / total_speed;
+                        let remaining_secs = (tot - cur).checked_div(total_speed).unwrap_or(0);
                         s.jobs[job_idx].eta_seconds = remaining_secs as i64;
                         if remaining_secs == 0 {
                             s.jobs[job_idx].eta = "<1s".to_string();
@@ -343,6 +344,20 @@ fn parse_hashcat_status_json(s: &mut CrackState, line: &str, job_idx: usize) {
                 }
             }
         }
+    }
+}
+
+/// Parse an ETA duration string (`HH:MM:SS` or `D:HH:MM:SS`) into total seconds.
+pub fn parse_eta_to_seconds(eta: &str) -> Option<i64> {
+    let parts: Vec<i64> = eta
+        .trim()
+        .split(':')
+        .map(|p| p.trim().parse::<i64>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    match parts.as_slice() {
+        [h, m, s] => Some(h * 3600 + m * 60 + s),
+        [d, h, m, s] => Some(d * 86400 + h * 3600 + m * 60 + s),
+        _ => None,
     }
 }
 
@@ -374,6 +389,9 @@ pub fn parse_jtr_status_line(s: &mut CrackState, line: &str, job_idx: usize) -> 
                 let eta = after[..end_paren].trim();
                 if !eta.is_empty() {
                     s.jobs[job_idx].eta = eta.to_string();
+                    if let Some(secs) = parse_eta_to_seconds(eta) {
+                        s.jobs[job_idx].eta_seconds = secs;
+                    }
                 }
             }
         }
@@ -782,6 +800,35 @@ async fn wait_if_paused(state: &Arc<Mutex<CrackState>>) {
 // Standard orchestrator
 // ---------------------------------------------------------------------------
 
+/// Deterministic FNV-1a 64-bit hash for invariant cascade checkpoint keys.
+fn fnv1a_hash(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Compute an invariant per-attack checkpoint base path for cascade mode.
+/// Keyed by `(job_id, stage_label, attack_label)` rather than mutable `stage_idx` so
+/// dynamically injected adaptive stages never shift or collide with prior checkpoints.
+pub fn cascade_checkpoint_base_path(
+    session_name: &str,
+    job_id: usize,
+    stage_label: &str,
+    attack_label: &str,
+) -> (std::path::PathBuf, String) {
+    let ckpt_dir = crate::session::get_session_dir()
+        .join(session_name)
+        .join("checkpoints");
+    let _ = crate::fs_util::ensure_private_dir(&ckpt_dir);
+    let key_hash = fnv1a_hash(&format!("{}|{}", stage_label, attack_label));
+    let fname = format!("job_{}_c{:016x}", job_id, key_hash);
+    let session_key = format!("crackng_{}_{}", session_name, fname);
+    (ckpt_dir.join(fname), session_key)
+}
+
 /// Compute a per-job checkpoint base path inside `<session_dir>/<name>/checkpoints/`.
 pub fn checkpoint_base_path(
     session_name: &str,
@@ -854,6 +901,16 @@ fn cleanup_checkpoint(ckpt_base: &std::path::Path) {
     let _ = std::fs::remove_file(ckpt_base.with_extension("log"));
 }
 
+fn jtr_rule_arg(rule: &std::path::Path) -> String {
+    let s = rule.to_string_lossy();
+    // Hashcat .rule file paths are incompatible with JtR's --rules=<section>; map to Wordlist.
+    if s.ends_with(".rule") || s.contains('/') || s.contains('\\') {
+        "--rules=Wordlist".to_string()
+    } else {
+        format!("--rules={}", s)
+    }
+}
+
 /// Build the standard (non-cascade) Hashcat or JtR command for a job.
 /// Ensures Hashcat receives `<hashfile>` BEFORE any wordlist or brute-force mask.
 fn build_standard_command(
@@ -866,9 +923,12 @@ fn build_standard_command(
     if let (true, Some(mode)) = (use_gpu, &job.hashcat_mode) {
         let mut c = Command::new("hashcat");
         c.arg("-m").arg(mode);
-        let default_brute = args.attack_mode.is_none() && resolved_wordlist.is_none();
+        let default_brute =
+            args.attack_mode.is_none() && args.mask.is_none() && resolved_wordlist.is_none();
         if let Some(a) = &args.attack_mode {
             c.arg("-a").arg(a);
+        } else if args.mask.is_some() {
+            c.arg("-a").arg("3");
         } else if resolved_wordlist.is_some() {
             c.arg("-a").arg("0");
         } else {
@@ -876,8 +936,13 @@ fn build_standard_command(
         }
         // Hashcat requires <hashfile> BEFORE <wordlist|mask>
         c.arg(&job.hash_file_path);
-        if let Some(w) = resolved_wordlist {
+        if let Some(m) = &args.mask {
+            c.arg(m);
+        } else if let Some(w) = resolved_wordlist {
             c.arg(w);
+            if let Some(r) = &args.rules {
+                c.arg("-r").arg(r);
+            }
         } else if default_brute {
             c.arg("?a?a?a?a?a?a");
         }
@@ -897,8 +962,13 @@ fn build_standard_command(
             c.arg(format!("--format={}", fmt));
         }
         c.arg("--progress-every=5");
-        if let Some(w) = resolved_wordlist {
+        if let Some(m) = &args.mask {
+            c.arg(format!("--mask={}", m));
+        } else if let Some(w) = resolved_wordlist {
             c.arg(format!("--wordlist={}", w.display()));
+            if let Some(r) = &args.rules {
+                c.arg(jtr_rule_arg(r));
+            }
         }
         if let Some(secs) = args.stage_timeout {
             c.arg(format!("--max-run-time={}", secs.max(1)));
@@ -1359,6 +1429,7 @@ pub async fn run_cascade_orchestrator(
                 (a, name)
             };
 
+            let stage_desc = describe_stage(&stage);
             for (mut cmd, is_hashcat, attack_label) in attacks {
                 if let Some(limit) = args.stage_timeout {
                     if stage_started.elapsed().as_secs() >= limit {
@@ -1380,7 +1451,7 @@ pub async fn run_cascade_orchestrator(
                 }
 
                 // Single lock: set active job + status + engine
-                {
+                let job_id = {
                     let mut s = state.lock().await;
                     s.active_job_idx = Some(i);
                     s.jobs[i].status = format!("Cascade: {}", attack_label);
@@ -1389,11 +1460,36 @@ pub async fn run_cascade_orchestrator(
                     } else {
                         "Jumbo John".to_string()
                     };
-                }
+                    s.jobs[i].id
+                };
 
                 for a in &args.passthrough {
                     cmd.arg(a);
                 }
+
+                // Wire native engine checkpointing / mid-attack restore for cascade attacks
+                let cascade_ckpt = if let Some(ref sn) = args.session {
+                    let (base, key) =
+                        cascade_checkpoint_base_path(sn, job_id, &stage_desc, &attack_label);
+                    let (new_cmd, restored) = apply_checkpoint_or_restore(
+                        cmd,
+                        is_hashcat,
+                        &base,
+                        &key,
+                        remaining_budget,
+                    );
+                    cmd = new_cmd;
+                    if restored {
+                        let mut s = state.lock().await;
+                        s.push_log(format!(
+                            "[*] Restoring cascade checkpoint for '{}' (job {})",
+                            attack_label, i + 1
+                        ));
+                    }
+                    Some(base)
+                } else {
+                    None
+                };
 
                 let success = run_child(
                     cmd,
@@ -1404,6 +1500,17 @@ pub async fn run_cascade_orchestrator(
                     is_hashcat,
                 )
                 .await;
+
+                if let (Some(ref base), Some(exit_code)) = (&cascade_ckpt, success) {
+                    let completed_cleanly = if is_hashcat {
+                        exit_code == 0 || exit_code == 1
+                    } else {
+                        exit_code == 0
+                    };
+                    if completed_cleanly {
+                        cleanup_checkpoint(base);
+                    }
+                }
 
                 // Single lock: harvest JtR results + log + check if fully cracked or skipped
                 let should_break = {
@@ -1939,6 +2046,8 @@ Backend Device ID #1
         assert!(parse_jtr_status_line(&mut st, line1, 0));
         assert_eq!(st.jobs[0].speed, "1234Kp/s (12.34%)");
         assert_eq!(st.jobs[0].eta, "00:00:35");
+        assert_eq!(st.jobs[0].eta_seconds, 35);
+        assert_eq!(parse_eta_to_seconds("1:02:03:04"), Some(86400 + 7200 + 180 + 4));
 
         let line2 = "1g 0:00:00:10 0.1000g/s 4560p/s 4560c/s 4560C/s foo..bar";
         assert!(parse_jtr_status_line(&mut st, line2, 0));

@@ -260,7 +260,7 @@ fn compute_base_words(plaintexts: &[String]) -> Vec<(String, usize)> {
         }
     }
     let mut sorted: Vec<(String, usize)> = words.into_iter().collect();
-    sorted.sort_by(|a, b| b.1.cmp(&a.1));
+    sorted.sort_by_key(|a| std::cmp::Reverse(a.1));
     sorted.truncate(15);
     sorted
 }
@@ -285,7 +285,7 @@ fn compute_mask_frequency(plaintexts: &[String]) -> Vec<(String, usize)> {
         *freq.entry(mask).or_insert(0) += 1;
     }
     let mut sorted: Vec<(String, usize)> = freq.into_iter().collect();
-    sorted.sort_by(|a, b| b.1.cmp(&a.1));
+    sorted.sort_by_key(|a| std::cmp::Reverse(a.1));
     sorted.truncate(15);
     sorted
 }

@@ -180,6 +180,104 @@ async fn main() -> Result<()> {
         }
     }
 
+    // --show: recover already-cracked hashes from potfiles and saved sessions (no cracking)
+    if args.show {
+        let hash_file_path = args.hashes.as_ref()
+            .ok_or_else(|| anyhow::anyhow!("--show requires a hash file or raw hash string"))?;
+        let content = fs::read_to_string(hash_file_path)
+            .context("Failed to read hash file")?;
+        let format = if args.format == "auto" {
+            parser::detect_format(&content)
+        } else {
+            parser::parse_format_arg(&args.format)
+        };
+        let parsed_hashes = if format != parser::InputFormat::RawHashes {
+            parser::parse_input(&content, format)
+        } else {
+            Vec::new()
+        };
+
+        let mut show_state = CrackState {
+            overall_status: "Finished".to_string(),
+            start_time: Some(Local::now().timestamp()),
+            end_time: Some(Local::now().timestamp()),
+            ..Default::default()
+        };
+        let mut forced_hints: HashMap<String, (&str, &str, &str)> = HashMap::new();
+        let hash_lines: Vec<String> = if !parsed_hashes.is_empty() {
+            for ph in &parsed_hashes {
+                if let Some(user) = &ph.username {
+                    let acct = match ph.domain.as_deref() {
+                        Some(d) if !d.is_empty() => format!("{}\\{}", d, user),
+                        _ => user.clone(),
+                    };
+                    show_state.register_account(&ph.hash, acct);
+                }
+                if let Some(hint) = ph.forced_algo {
+                    forced_hints.insert(ph.hash.clone(), hint);
+                }
+            }
+            parsed_hashes.iter().map(|ph| ph.hash.clone()).collect()
+        } else {
+            content.lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .collect()
+        };
+
+        // Combine Hashcat/JtR potfiles + all saved crack-ng sessions
+        let mut combined_pot = potfile::read_potfiles();
+        for rec in crack_ng::tui::load_all_recovered() {
+            combined_pot.push(potfile::PotfileEntry {
+                hash: rec.hash,
+                plaintext: rec.plaintext,
+            });
+        }
+
+        let (remaining, cracked) = potfile::filter_known_hashes(&hash_lines, &combined_pot);
+        for ac in &cracked {
+            let algo = if let Some((algo_name, _, _)) = forced_hints.get(&ac.hash) {
+                algo_name.to_string()
+            } else if let Some(sig) = SIGNATURES.iter().find(|s| s.regex.is_match(&ac.hash)) {
+                sig.name.to_string()
+            } else {
+                "Recovered".to_string()
+            };
+            show_state.insert_recovered(ExportRecord {
+                hash: ac.hash.clone(),
+                plaintext: ac.plaintext.clone(),
+                algo,
+                timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                ..Default::default()
+            });
+        }
+
+        println!(
+            "[*] Showing {}/{} cracked hashes ({} remaining)",
+            show_state.recovered.len(),
+            hash_lines.len(),
+            remaining.len()
+        );
+        for r in &show_state.recovered {
+            if r.accounts.is_empty() {
+                println!("{}: {}", r.hash, r.plaintext);
+            } else {
+                println!("{}: {} [{}]", r.hash, r.plaintext, r.accounts.join(", "));
+            }
+        }
+        if let Some(export_path) = &args.export {
+            export_results(export_path, &show_state.recovered)?;
+            println!("[+] Exported {} hashes to {}", show_state.recovered.len(), export_path.display());
+        }
+        if let Some(report_path) = &args.report {
+            let rpt = report::generate_report(&show_state);
+            let html = report::render_html(&rpt);
+            crack_ng::fs_util::write_private_file_atomic(report_path, html.as_bytes())?;
+            println!("[+] Report written to {}", report_path.display());
+        }
+        return Ok(());
+    }
+
     // --identify: detect hash types and exit (no cracking)
     if args.identify {
         let hash_file_path = args.hashes.as_ref()
@@ -379,10 +477,30 @@ async fn main() -> Result<()> {
     if !already_cracked.is_empty() {
         initial_state.push_log(format!("[+] {} hashes already cracked (from potfiles)", already_cracked.len()));
         for ac in &already_cracked {
+            let detected_algo = if let Some((algo_name, _, _)) = forced_hints.get(&ac.hash) {
+                algo_name.to_string()
+            } else if let Some(sig) = SIGNATURES.iter().find(|s| s.regex.is_match(&ac.hash)) {
+                if let Some(ref m) = args.mode {
+                    if crack_ng::state::is_ambiguous_hex_algo(sig.name) {
+                        crack_ng::state::resolve_mode_override(m).0
+                    } else {
+                        sig.name.to_string()
+                    }
+                } else {
+                    sig.name.to_string()
+                }
+            } else {
+                "Potfile".to_string()
+            };
+            let algo_label = if detected_algo == "Potfile" {
+                "Potfile".to_string()
+            } else {
+                format!("{} (Potfile)", detected_algo)
+            };
             initial_state.insert_recovered(ExportRecord {
                 hash: ac.hash.clone(),
                 plaintext: ac.plaintext.clone(),
-                algo: "Potfile".to_string(),
+                algo: algo_label,
                 timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
                 ..Default::default()
             });
@@ -530,7 +648,7 @@ async fn main() -> Result<()> {
                 }
             }
             // Re-sort after decompression changed sizes
-            wls.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+            wls.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
             // Remove still-compressed entries (failed decompression)
             wls.retain(|w| !w.compressed);
         }
@@ -542,7 +660,13 @@ async fn main() -> Result<()> {
                 w.clone()
             }
         });
-        let config = cascade::build_default_cascade(resolved_user_wl.as_ref(), &wls, &rules);
+        let config = cascade::build_cascade_with_options(
+            resolved_user_wl.as_ref(),
+            &wls,
+            &rules,
+            args.rules.as_ref(),
+            args.mask.as_deref(),
+        );
         // Build structured cascade plan for the Strategy tab (preserve existing plan on resume)
         if initial_state.cascade_plan.is_empty() {
             initial_state.cascade_plan = config.stages.iter().enumerate().map(|(i, stage)| {
@@ -691,6 +815,12 @@ async fn main() -> Result<()> {
                     continue;
                 }
 
+                // Close help overlay on Esc or ?
+                if st.show_help && matches!(key.code, KeyCode::Esc | KeyCode::Char('?')) {
+                    st.show_help = false;
+                    continue;
+                }
+
                 match key.code {
                     KeyCode::Char('q') | KeyCode::Char('Q') => {
                         st.quit_requested = true;
@@ -719,15 +849,40 @@ async fn main() -> Result<()> {
                         let max_tab = 4;
                         st.active_tab = if st.active_tab == 0 { max_tab } else { st.active_tab - 1 };
                     }
+                    KeyCode::Up => {
+                        let t = st.active_tab.min(4);
+                        st.tab_scroll[t] = st.tab_scroll[t].saturating_sub(1);
+                    }
+                    KeyCode::Down => {
+                        let t = st.active_tab.min(4);
+                        st.tab_scroll[t] = st.tab_scroll[t].saturating_add(1);
+                    }
+                    KeyCode::PageUp => {
+                        let t = st.active_tab.min(4);
+                        st.tab_scroll[t] = st.tab_scroll[t].saturating_sub(15);
+                    }
+                    KeyCode::PageDown => {
+                        let t = st.active_tab.min(4);
+                        st.tab_scroll[t] = st.tab_scroll[t].saturating_add(15);
+                    }
+                    KeyCode::Home => {
+                        let t = st.active_tab.min(4);
+                        st.tab_scroll[t] = 0;
+                    }
                     KeyCode::Char('/') if st.active_tab == 2 => {
                         st.search_active = true;
                         st.search_query.clear();
+                        st.tab_scroll[2] = 0;
                     }
                     KeyCode::Esc if !st.search_query.is_empty() => {
                         st.search_query.clear();
+                        st.tab_scroll[2] = 0;
                     }
                     KeyCode::Char('e') | KeyCode::Char('E') => {
-                        let export_path = std::path::PathBuf::from("crack-ng-export.csv");
+                        let export_path = args
+                            .export
+                            .clone()
+                            .unwrap_or_else(|| std::path::PathBuf::from("crack-ng-export.csv"));
                         let count = st.recovered.len();
                         match export_results(&export_path, &st.recovered) {
                             Ok(_) => st.push_log(format!("[+] Exported {} hashes to {}", count, export_path.display())),

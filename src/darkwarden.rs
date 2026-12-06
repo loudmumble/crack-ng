@@ -104,7 +104,7 @@ impl DarkwardenClient {
 
         let client = build_http_client(self.trust_ca.as_deref())?;
 
-        let resp = client.post(&format!("{}/enroll", self.base_url))
+        let resp = client.post(format!("{}/enroll", self.base_url))
             .header("Content-Type", "application/json")
             .json(&body)
             .send()
@@ -130,7 +130,7 @@ impl DarkwardenClient {
             "public_key": svid.public_key,
         });
 
-        let resp = client.post(&format!("{}/renew", self.base_url))
+        let resp = client.post(format!("{}/renew", self.base_url))
             .header("Content-Type", "application/json")
             .json(&body)
             .send()
@@ -202,7 +202,7 @@ impl DarkwardenClient {
                     "name": svid.name,
                     "public_key": svid.public_key,
                 });
-                let resp = client.post(&format!("{}/renew", base_url))
+                let resp = client.post(format!("{}/renew", base_url))
                     .header("Content-Type", "application/json")
                     .json(&body)
                     .send()

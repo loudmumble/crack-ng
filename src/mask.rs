@@ -21,7 +21,7 @@ pub fn analyze_cracked_passwords(passwords: &[String]) -> Vec<String> {
 
     // Sort by frequency descending, take top 20
     let mut ranked: Vec<(String, usize)> = mask_counts.into_iter().collect();
-    ranked.sort_by(|a, b| b.1.cmp(&a.1));
+    ranked.sort_by_key(|a| std::cmp::Reverse(a.1));
     ranked.truncate(20);
 
     ranked.into_iter().map(|(mask, _)| mask).collect()
@@ -48,6 +48,7 @@ fn password_to_mask(password: &str) -> String {
 
 /// Generate "smart" masks based on common password construction patterns
 /// observed in the cracked set.
+#[allow(clippy::manual_repeat_n)]
 fn generate_structural_masks(passwords: &[&String]) -> Vec<String> {
     let mut extra_masks = Vec::new();
 

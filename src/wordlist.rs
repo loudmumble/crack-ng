@@ -123,7 +123,7 @@ pub fn discover_wordlists(extra_dirs: &[PathBuf]) -> Vec<WordlistInfo> {
     }
 
     // Sort largest-first so cascade stages get the most comprehensive wordlist
-    wordlists.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+    wordlists.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
     dedup_by_path(&mut wordlists);
 
     wordlists

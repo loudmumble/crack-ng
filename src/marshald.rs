@@ -120,7 +120,7 @@ impl MarshaldClient {
             .timeout(std::time::Duration::from_secs(10))
             .build()?;
 
-        let resp = client.get(&format!("{}/agents", self.base_url)).send().await?;
+        let resp = client.get(format!("{}/agents", self.base_url)).send().await?;
         if !resp.status().is_success() {
             return Ok(false);
         }

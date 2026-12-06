@@ -301,3 +301,87 @@ fn test_e2e_stage_timeout_bounds_uncrackable_cascade() {
         elapsed
     );
 }
+
+#[test]
+fn test_e2e_mask_rules_and_show_mode() {
+    let tmp = TempDir::new().unwrap();
+    if !has_john(tmp.path()) {
+        return;
+    }
+
+    let data_dir = tmp.path().join("data");
+    let mask_hash = tmp.path().join("mask.txt");
+    let rule_hash = tmp.path().join("rule.txt");
+    let wl = tmp.path().join("wl.txt");
+    let show_csv = tmp.path().join("shown.csv");
+
+    // 1. --mask '?l?l?l' cracks MD5("cat") = d077f244def8a70e5ea758bd8352fcd8
+    fs::write(&mask_hash, "d077f244def8a70e5ea758bd8352fcd8\n").unwrap();
+    let out1 = Command::new(crack_ng_bin())
+        .env("HOME", tmp.path())
+        .args([
+            mask_hash.to_str().unwrap(),
+            "--mask",
+            "?l?l?l",
+            "--force-cpu",
+            "--no-tui",
+            "--session",
+            "mask_sess",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to run --mask");
+    let stdout1 = String::from_utf8_lossy(&out1.stdout);
+    assert!(out1.status.success(), "mask stdout:\n{}", stdout1);
+    assert!(stdout1.contains("cat"), "expected 'cat' in:\n{}", stdout1);
+
+    // 2. --rules Wordlist cracks MD5("Summer1") = 8a5f1e2bd269a9254cc2bdd7023a7d5b from base word "Summer"
+    fs::write(&rule_hash, "8a5f1e2bd269a9254cc2bdd7023a7d5b\n").unwrap();
+    fs::write(&wl, "Summer\n").unwrap();
+    let out2 = Command::new(crack_ng_bin())
+        .env("HOME", tmp.path())
+        .args([
+            rule_hash.to_str().unwrap(),
+            wl.to_str().unwrap(),
+            "--rules",
+            "Wordlist",
+            "--force-cpu",
+            "--no-tui",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to run --rules");
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(out2.status.success(), "rules stdout:\n{}", stdout2);
+    assert!(stdout2.contains("Summer1"), "expected 'Summer1' in:\n{}", stdout2);
+
+    // 3. --show recovers both from potfile/saved sessions instantly & exports CSV
+    let both = tmp.path().join("both.txt");
+    fs::write(
+        &both,
+        "d077f244def8a70e5ea758bd8352fcd8\n8a5f1e2bd269a9254cc2bdd7023a7d5b\n",
+    )
+    .unwrap();
+    let out3 = Command::new(crack_ng_bin())
+        .env("HOME", tmp.path())
+        .args([
+            "--show",
+            both.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--export",
+            show_csv.to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to run --show");
+    let stdout3 = String::from_utf8_lossy(&out3.stdout);
+    assert!(out3.status.success(), "show stdout:\n{}", stdout3);
+    assert!(stdout3.contains("Showing 2/2 cracked hashes"), "show stdout:\n{}", stdout3);
+    assert!(stdout3.contains("cat"));
+    assert!(stdout3.contains("Summer1"));
+    let csv = fs::read_to_string(&show_csv).unwrap();
+    assert!(csv.contains("cat"));
+    assert!(csv.contains("Summer1"));
+}

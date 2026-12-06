@@ -105,6 +105,18 @@ pub struct Args {
     #[arg(long, value_name = "SECS", help_heading = "Attack")]
     pub stage_timeout: Option<u64>,
 
+    /// Rule file (Hashcat .rule path) or rule section name (JtR --rules=<name>)
+    #[arg(short = 'r', long, value_name = "RULE", help_heading = "Attack")]
+    pub rules: Option<PathBuf>,
+
+    /// Mask pattern for mask attack (e.g. '?u?l?l?l?d?d') — works on both Hashcat and JtR
+    #[arg(long, value_name = "MASK", help_heading = "Attack")]
+    pub mask: Option<String>,
+
+    /// Show already-cracked hashes from potfiles and saved sessions, then exit (no cracking)
+    #[arg(long, help_heading = "Info")]
+    pub show: bool,
+
     /// Input format hint: auto, ntds, shadow, kerberoast, asrep, responder
     #[arg(long, default_value = "auto", help_heading = "Input")]
     pub format: String,
@@ -356,6 +368,9 @@ pub struct CrackState {
     /// Cached report text and the recovered count when it was generated
     #[serde(skip)]
     pub cached_report_text: Option<(usize, String)>,
+    /// Per-tab vertical scroll offsets for the 5 Main UI tabs (ephemeral UI state)
+    #[serde(skip)]
+    pub tab_scroll: [usize; 5],
 }
 
 impl CrackState {

@@ -20,25 +20,49 @@ fn tools() -> Value {
             "description": "Identify the hash type(s) of a hash string or hash file. Read-only, no cracking.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "input": { "type": "string", "description": "A hash string or path to a hash file" } },
+                "properties": {
+                    "input":  { "type": "string", "description": "A hash string or path to a hash file" },
+                    "mode":   { "type": "string", "description": "Optional Hashcat mode override for ambiguous hex hashes (e.g. '1000' for NTLM)" },
+                    "format": { "type": "string", "description": "Optional input format hint: auto, ntds, shadow, kerberoast, asrep, responder" }
+                },
                 "required": ["input"]
             }
         },
         {
             "name": "crackng_list_modes",
-            "description": "List all supported hash types/modes (60+).",
+            "description": "List all supported hash types/modes (63+).",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "crackng_crack",
-            "description": "Crack a hash file with a wordlist in headless/batch mode. Auto-selects hashcat (GPU) or John (CPU).",
+            "description": "Crack a hash file or hash string in headless/batch mode. Auto-selects hashcat (GPU) or John (CPU).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "hashes":   { "type": "string", "description": "Path to the hash file" },
-                    "wordlist": { "type": "string", "description": "Path to the wordlist" }
+                    "hashes":        { "type": "string",  "description": "Path to the hash file or raw hash string" },
+                    "wordlist":      { "type": "string",  "description": "Optional path to a wordlist" },
+                    "mode":          { "type": "string",  "description": "Optional Hashcat mode override (e.g. '1000')" },
+                    "format":        { "type": "string",  "description": "Optional input format hint: auto, ntds, shadow, kerberoast, asrep, responder" },
+                    "rules":         { "type": "string",  "description": "Optional rule file path or JtR rule section name" },
+                    "mask":          { "type": "string",  "description": "Optional mask pattern (e.g. '?l?l?l')" },
+                    "cascade":       { "type": "boolean", "description": "Enable smart multi-stage cascade attack" },
+                    "stage_timeout": { "type": "integer", "description": "Maximum runtime in seconds per attack / cascade stage" },
+                    "force_cpu":     { "type": "boolean", "description": "Force CPU cracking via John the Ripper" },
+                    "session":       { "type": "string",  "description": "Optional session name to persist progress" },
+                    "data_dir":      { "type": "string",  "description": "Optional data directory for sessions and cache" },
+                    "timeout_secs":  { "type": "integer", "description": "Overall MCP tool execution timeout in seconds (default 300)" }
                 },
-                "required": ["hashes", "wordlist"]
+                "required": ["hashes"]
+            }
+        },
+        {
+            "name": "crackng_db_dump",
+            "description": "List all previously recovered credentials across saved crack-ng sessions (read-only).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "data_dir": { "type": "string", "description": "Optional data directory containing saved sessions" }
+                }
             }
         }
     ])
@@ -54,8 +78,14 @@ fn call_tool(name: &str, args: &Value) -> Result<String, String> {
                 .get("input")
                 .and_then(Value::as_str)
                 .ok_or("input is required")?;
-            // Use `--hashes=<val>` so values starting with '-' cannot be parsed as flags.
+            // Use `--flag=<val>` so values starting with '-' cannot be parsed as flags.
             cmd.args(["--identify", "--no-tui", &format!("--hashes={}", input)]);
+            if let Some(m) = args.get("mode").and_then(Value::as_str) {
+                cmd.arg(format!("--mode={}", m));
+            }
+            if let Some(f) = args.get("format").and_then(Value::as_str) {
+                cmd.arg(format!("--format={}", f));
+            }
         }
         "crackng_list_modes" => {
             cmd.arg("--list-modes");
@@ -65,15 +95,43 @@ fn call_tool(name: &str, args: &Value) -> Result<String, String> {
                 .get("hashes")
                 .and_then(Value::as_str)
                 .ok_or("hashes is required")?;
-            let wordlist = args
-                .get("wordlist")
-                .and_then(Value::as_str)
-                .ok_or("wordlist is required")?;
-            cmd.args([
-                &format!("--hashes={}", hashes),
-                &format!("--wordlist={}", wordlist),
-                "--no-tui",
-            ]);
+            cmd.args([&format!("--hashes={}", hashes), "--no-tui"]);
+            if let Some(wl) = args.get("wordlist").and_then(Value::as_str) {
+                cmd.arg(format!("--wordlist={}", wl));
+            }
+            if let Some(m) = args.get("mode").and_then(Value::as_str) {
+                cmd.arg(format!("--mode={}", m));
+            }
+            if let Some(f) = args.get("format").and_then(Value::as_str) {
+                cmd.arg(format!("--format={}", f));
+            }
+            if let Some(r) = args.get("rules").and_then(Value::as_str) {
+                cmd.arg(format!("--rules={}", r));
+            }
+            if let Some(mask) = args.get("mask").and_then(Value::as_str) {
+                cmd.arg(format!("--mask={}", mask));
+            }
+            if args.get("cascade").and_then(Value::as_bool).unwrap_or(false) {
+                cmd.arg("--cascade");
+            }
+            if let Some(st) = args.get("stage_timeout").and_then(Value::as_u64) {
+                cmd.arg(format!("--stage-timeout={}", st.max(1)));
+            }
+            if args.get("force_cpu").and_then(Value::as_bool).unwrap_or(false) {
+                cmd.arg("--force-cpu");
+            }
+            if let Some(sn) = args.get("session").and_then(Value::as_str) {
+                cmd.arg(format!("--session={}", sn));
+            }
+            if let Some(dd) = args.get("data_dir").and_then(Value::as_str) {
+                cmd.arg(format!("--data-dir={}", dd));
+            }
+        }
+        "crackng_db_dump" => {
+            cmd.arg("--no-tui");
+            if let Some(dd) = args.get("data_dir").and_then(Value::as_str) {
+                cmd.arg(format!("--data-dir={}", dd));
+            }
         }
         other => return Err(format!("unknown tool: {other}")),
     }
@@ -149,10 +207,8 @@ fn error(id: Value, code: i64, message: &str) -> Value {
 /// Dispatch a single decoded request to its response (split out for testability).
 /// Returns `None` for JSON-RPC 2.0 notifications (requests with no `id` field).
 pub fn dispatch(req: &Value) -> Option<Value> {
-    let id = match req.get("id") {
-        Some(id) => id.clone(),
-        None => return None, // JSON-RPC 2.0 notification: MUST NOT send a response
-    };
+    // JSON-RPC 2.0 notification (no `id`): MUST NOT send a response
+    let id = req.get("id")?.clone();
     let resp = match req.get("method").and_then(Value::as_str).unwrap_or("") {
         "initialize" => result(id, json!({
             "protocolVersion": "2024-11-05",
@@ -211,7 +267,7 @@ mod tests {
         let init = dispatch(&json!({"jsonrpc":"2.0","id":1,"method":"initialize"})).unwrap();
         assert_eq!(init["result"]["serverInfo"]["name"], "crack-ng");
         let list = dispatch(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 3);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 4);
     }
 
     #[test]

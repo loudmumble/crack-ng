@@ -28,13 +28,23 @@ pub fn build_default_cascade(
     wordlists: &[WordlistInfo],
     rules: &[PathBuf],
 ) -> CascadeConfig {
+    build_cascade_with_options(user_wordlist, wordlists, rules, None, None)
+}
+
+pub fn build_cascade_with_options(
+    user_wordlist: Option<&PathBuf>,
+    wordlists: &[WordlistInfo],
+    rules: &[PathBuf],
+    user_rule: Option<&PathBuf>,
+    user_mask: Option<&str>,
+) -> CascadeConfig {
     let mut stages = vec![CascadeStage::PotfileCheck];
 
-    // Stage 1: User-provided wordlist (no rules -- raw, as the user intended)
+    // Stage 1: User-provided wordlist (with --rules if provided)
     if let Some(wl) = user_wordlist {
         stages.push(CascadeStage::WordlistAttack {
             wordlist: wl.clone(),
-            rules: None,
+            rules: user_rule.cloned(),
         });
     }
 
@@ -83,16 +93,22 @@ pub fn build_default_cascade(
         }
     }
 
-    // Common password masks
+    // Common password masks (prepend user --mask if provided)
+    let mut default_masks: Vec<String> = vec![
+        "?u?l?l?l?l?l?d?d".into(),
+        "?u?l?l?l?l?l?l?d?d".into(),
+        "?u?l?l?l?l?l?d?d?s".into(),
+        "?u?l?l?l?l?l?l?d?d?d?d".into(),
+        "?d?d?d?d?d?d".into(),
+        "?d?d?d?d?d?d?d?d".into(),
+    ];
+    if let Some(m) = user_mask {
+        if !m.is_empty() && !default_masks.iter().any(|existing| existing == m) {
+            default_masks.insert(0, m.to_string());
+        }
+    }
     stages.push(CascadeStage::MaskAttack {
-        masks: vec![
-            "?u?l?l?l?l?l?d?d".into(),
-            "?u?l?l?l?l?l?l?d?d".into(),
-            "?u?l?l?l?l?l?d?d?s".into(),
-            "?u?l?l?l?l?l?l?d?d?d?d".into(),
-            "?d?d?d?d?d?d".into(),
-            "?d?d?d?d?d?d?d?d".into(),
-        ],
+        masks: default_masks,
     });
 
     // Incremental brute force (last resort)
