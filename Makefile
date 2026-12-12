@@ -2,7 +2,7 @@
 
 BINARY_NAME := crack-ng
 BUILD_DIR   := build
-VERSION     := $(shell cat VERSION 2>/dev/null || echo "0.1.0")
+VERSION     := $(shell cat VERSION 2>/dev/null | sed 's/^v//' || echo "0.1.0")
 
 build:
 	@mkdir -p $(BUILD_DIR)

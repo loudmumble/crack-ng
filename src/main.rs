@@ -899,3 +899,46 @@ fn looks_like_hash(s: &str) -> bool {
     }
     false
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_looks_like_hash_md5() {
+        assert!(looks_like_hash("5d41402abc4b2a76b9719d911017c592"));
+        assert!(looks_like_hash("5f4dcc3b5aa765d61d8327deb882cf99"));
+    }
+
+    #[test]
+    fn test_looks_like_hash_sha1() {
+        assert!(looks_like_hash("a94a8fe5ccb19ba61c4c0873d391e987982fbbd3"));
+        assert!(looks_like_hash("da39a3ee5e6b4b0d3255bfef95601890afd80709"));
+    }
+
+    #[test]
+    fn test_looks_like_hash_sha256() {
+        assert!(looks_like_hash("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+    }
+
+    #[test]
+    fn test_looks_like_hash_bcrypt() {
+        assert!(looks_like_hash("$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"));
+        assert!(looks_like_hash("$2b$12$KlS1BE8WzPbFEHaKdOJ0ee3FqJFqJFqJFqJFqJFqJFqJFqJFqJFqJ"));
+    }
+
+    #[test]
+    fn test_looks_like_hash_not_hash() {
+        assert!(!looks_like_hash("password"));
+        assert!(!looks_like_hash("hello world"));
+        assert!(!looks_like_hash(""));
+        assert!(!looks_like_hash("not-a-hash"));
+    }
+
+    #[test]
+    fn test_looks_like_hash_short_hex() {
+        // Too short to be a hash
+        assert!(!looks_like_hash("abc123"));
+        assert!(!looks_like_hash("12345"));
+    }
+}

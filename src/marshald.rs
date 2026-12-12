@@ -4,6 +4,7 @@ use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 
 #[derive(Serialize, Deserialize)]
@@ -157,7 +158,15 @@ impl MarshaldClient {
         };
 
         let kp_json = serde_json::to_string_pretty(&kp)?;
-        fs::write(&key_path, &kp_json)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&key_path)?;
+        f.write_all(kp_json.as_bytes())?;
 
         Ok(kp)
     }

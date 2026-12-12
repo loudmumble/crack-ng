@@ -1,7 +1,8 @@
 /// Darkwarden client — enrolls crack-ng with the identity authority.
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -134,7 +135,15 @@ impl DarkwardenClient {
         fs::create_dir_all(&self.data_dir)?;
         let svid_path = self.data_dir.join("svid.json");
         let json = serde_json::to_string_pretty(svid)?;
-        fs::write(&svid_path, &json)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&svid_path)?;
+        file.write_all(json.as_bytes())?;
         Ok(())
     }
 
@@ -186,9 +195,20 @@ impl DarkwardenClient {
                         };
                         let json = match serde_json::to_string_pretty(&new_svid) {
                             Ok(j) => j,
-                            Err(_) => continue,
+                            Err(e) => {
+                                eprintln!("darkwarden: failed to serialize renewed SVID: {}", e);
+                                continue;
+                            }
                         };
-                        let _ = fs::write(&svid_path, &json);
+                        let mut opts = std::fs::OpenOptions::new();
+                        opts.write(true).create(true).truncate(true);
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::OpenOptionsExt;
+                            opts.mode(0o600);
+                        }
+                        let _ = opts.open(&svid_path)
+                            .and_then(|mut f| f.write_all(json.as_bytes()));
                     }
                     _ => {}
                 }
