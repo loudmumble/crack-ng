@@ -402,3 +402,9 @@ ssh://git@git.example.com/loudmumble/crack-ng.git
 ## License
 
 GNU Affero General Public License v3.0 — see [LICENSE](LICENSE).
+
+---
+
+### Commercial Licensing, Audits & Advisory
+Maintained by **loudmumble LLC** ([loudmumble.com](https://loudmumble.com)).  
+Available for agentic AI & MCP security audits, sovereign local-first AI isolation pilots, custom security tooling, and commercial licensing inquiries: **dev@loudmumble.com**.
